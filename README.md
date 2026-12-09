@@ -15,9 +15,9 @@
 
 Created by Maksim Radaev/[@vflame6](https://github.com/vflame6)
 
-![Uncial Demo](static/uncial_demo.png)
-
 ## Features
+
+![Uncial Demo](static/uncial_demo.png)
 
 - GitHub-flavored Markdown: tables, task lists, strikethrough, autolinks,
   footnotes, fenced code, raw HTML, LaTeX math and Mermaid diagrams, rendered

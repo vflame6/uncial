@@ -1,10 +1,21 @@
-# Uncial
+![Uncial Social Preview](static/uncial-social-preview.png)
 
-Uncial is a small native macOS Markdown reader and editor. 
+<h1 align="center">
+    Uncial
+</h1>
+
+<p align="center">
+<a href="https://github.com/vflame6/uncial/releases"><img src="https://img.shields.io/github/release/vflame6/uncial"></a>
+<a href="https://github.com/vflame6/uncial/blob/main/LICENSE"><img src="https://img.shields.io/github/license/vflame6/uncial"></a>
+<a href="https://github.com/vflame6/uncial/issues"><img src="https://img.shields.io/badge/contributions-welcome-brightgreen.svg?style=flat"></a>
+<a href="https://t.me/vflame6"><img src="https://img.shields.io/badge/Follow-@vflame6-33a3e1?style=flat&logo=telegram"></a>
+</p>
+
+`Uncial` is a small native macOS Markdown reader and editor. 
 
 Created by Maksim Radaev/[@vflame6](https://github.com/vflame6)
 
-![uncial](static/uncial_demo.png)
+![Uncial Demo](static/uncial_demo.png)
 
 ## Features
 

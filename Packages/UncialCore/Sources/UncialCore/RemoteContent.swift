@@ -33,13 +33,23 @@ public enum RemoteContent {
 
     /// `html` with every reference to the web on a resource element neutralized.
     public static func block(in html: String) -> String {
-        guard html.contains("<") else { return html }
+        blocking(in: html).html
+    }
+
+    /// `block(in:)`, and how many references it disarmed: every attribute it renamed `data-blocked-…`
+    /// and every `style` attribute that named the web. A `<meta http-equiv>` is not one of them: it
+    /// loads nothing, and the window obeys none whatever the setting. Above zero, the window says that
+    /// remote content was blocked and offers to load it for that document.
+    public static func blocking(in html: String) -> (html: String, count: Int) {
+        guard html.contains("<") else { return (html, 0) }
+        var count = 0
         var output = replacing(resourceTag, in: html) { tag in
             var tag = replacing(resourceAttribute, in: tag) { attribute, match, source in
                 let name = source.substring(with: match.range(at: 1)).lowercased()
                 let value = [3, 4, 5].map(match.range(at:)).first { $0.location != NSNotFound }.map(source.substring(with:)) ?? ""
                 let separator: Character? = name == "srcset" || name == "imagesrcset" ? "," : name == "values" ? ";" : nil
                 guard isRemote(value, separatedBy: separator) else { return attribute }
+                count += 1
                 return "data-blocked-" + attribute
             }
             if tag.lowercased().hasPrefix("<meta") {
@@ -47,14 +57,16 @@ public enum RemoteContent {
             }
             return tag
         }
-        guard output.range(of: "style", options: .caseInsensitive) != nil else { return output }
+        guard output.range(of: "style", options: .caseInsensitive) != nil else { return (output, count) }
         output = replacing(styleAttribute, in: output) { attribute, match, source in
             let disarmed = styleURL.stringByReplacingMatches(in: attribute, range: NSRange(location: 0, length: (attribute as NSString).length), withTemplate: "none")
             let value = [2, 3, 4].map(match.range(at:)).first { $0.location != NSNotFound }.map(source.substring(with:)) ?? ""
             let rest = styleURL.stringByReplacingMatches(in: value, range: NSRange(location: 0, length: (value as NSString).length), withTemplate: "none")
-            return styleIsRemote(rest) ? "data-blocked-" + attribute : disarmed
+            let blocked = styleIsRemote(rest)
+            if blocked || disarmed != attribute { count += 1 }
+            return blocked ? "data-blocked-" + attribute : disarmed
         }
-        return output
+        return (output, count)
     }
 
     /// `html` with every `<meta http-equiv>` renamed as `block(in:)` renames it (`data-blocked-http-equiv`),

@@ -4,7 +4,7 @@ import WebKit
 
 /// Shows the rendered document. Page JavaScript is off (Markdown is untrusted input); only
 /// app-authored scripts run: scroll position save/restore, the article body swap, the scroll
-/// observer and copy-button user scripts and scroll-to-line (see `PreviewScripts`). Navigation is the app's own or a
+/// observer, copy-button and link-hover user scripts and scroll-to-line (see `PreviewScripts`). Navigation is the app's own or a
 /// click, and with remote content off a content rule list keeps every load off the web.
 struct WebView: NSViewRepresentable {
     let body: String
@@ -27,18 +27,20 @@ struct WebView: NSViewRepresentable {
     var scrollTarget: ScrollTarget?
     /// Called with the 1-based fractional line at the top of the viewport when the page scrolls.
     var onScroll: ((Double) -> Void)?
+    /// Called with where the link under the pointer leads (`LinkTarget.display`), nil when it is over none.
+    var onHoverLink: ((String?) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    /// The preview's web view, driven by `coordinator`: page JavaScript off, the app's two user scripts
-    /// (the scroll observer and the copy buttons) and the handlers they post to.
+    /// The preview's web view, driven by `coordinator`: page JavaScript off, the app's three user scripts
+    /// (the scroll observer, the copy buttons and the link under the pointer) and the handlers they post to.
     static func makeWebView(coordinator: Coordinator, frame: NSRect = .zero) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
-        for script in [PreviewScripts.observer, PreviewScripts.copyButtons] {
+        for script in [PreviewScripts.observer, PreviewScripts.copyButtons, PreviewScripts.linkHover] {
             configuration.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         }
-        for name in [PreviewScripts.messageHandlerName, PreviewScripts.copyHandlerName] {
+        for name in [PreviewScripts.messageHandlerName, PreviewScripts.copyHandlerName, PreviewScripts.hoverHandlerName] {
             configuration.userContentController.add(ScriptMessageProxy(target: coordinator), name: name)
         }
         let webView = WKWebView(frame: frame, configuration: configuration)
@@ -57,6 +59,7 @@ struct WebView: NSViewRepresentable {
         let webView = Self.makeWebView(coordinator: context.coordinator)
         handle.webView = webView
         context.coordinator.onScroll = onScroll
+        context.coordinator.onHoverLink = onHoverLink
         context.coordinator.setLineNumbers(lineNumbers)
         context.coordinator.setTextScale(textScale)
         context.coordinator.attachments = attachments
@@ -67,6 +70,7 @@ struct WebView: NSViewRepresentable {
 
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.onScroll = onScroll
+        context.coordinator.onHoverLink = onHoverLink
         context.coordinator.setLineNumbers(lineNumbers)
         context.coordinator.setTextScale(textScale)
         context.coordinator.attachments = attachments
@@ -98,6 +102,9 @@ struct WebView: NSViewRepresentable {
 
         weak var webView: WKWebView?
         var onScroll: ((Double) -> Void)?
+        var onHoverLink: ((String?) -> Void)?
+        /// The link the page last reported under the pointer, as shown; a new page or body has none.
+        private var hoveredLink: String?
         /// Where a clicked link to a missing local file is looked for, from the page's base URL.
         var attachments: AttachmentSearch = .direct
         private var page: Page?
@@ -156,16 +163,27 @@ struct WebView: NSViewRepresentable {
             }
         }
 
-        /// What the app's scripts post: the line at the top of the page as it scrolls, or the code of a
-        /// block whose copy button was clicked.
+        /// What the app's scripts post: the line at the top of the page as it scrolls, the code of a
+        /// block whose copy button was clicked, or the destination of the link under the pointer.
         func receive(_ body: Any, from handler: String = PreviewScripts.messageHandlerName) {
             if handler == PreviewScripts.copyHandlerName {
                 if let code = body as? String { writePasteboard(code) }
                 return
             }
+            if handler == PreviewScripts.hoverHandlerName {
+                hover(LinkTarget.display(body as? String, page: webView?.url))
+                return
+            }
             guard let dictionary = body as? [String: Any], let line = dictionary["line"] as? Double else { return }
             visibleLine = line
             onScroll?(line)
+        }
+
+        /// Hands on a change of the link under the pointer.
+        private func hover(_ target: String?) {
+            guard target != hoveredLink else { return }
+            hoveredLink = target
+            onHoverLink?(target)
         }
 
         private func reapplyScrollTarget(in webView: WKWebView) {
@@ -231,10 +249,16 @@ struct WebView: NSViewRepresentable {
         private func replaceBody(_ body: String, in webView: WKWebView) {
             let article = "<article class=\"markdown-body\">\n\(body)\n</article>"
             // The new code blocks get their copy buttons in the same turn, before anything is laid out.
-            let script = "document.body.innerHTML = \(JavaScriptLiteral.string(article)); \(PreviewScripts.refreshCopyButtons)"
+            let script = "document.body.innerHTML = \(JavaScriptLiteral.string(article)); \(PreviewScripts.refreshCopyButtons) \(PreviewScripts.forgetHover)"
             webView.evaluateJavaScript(script) { [weak self] _, _ in
                 self?.reapplyScrollTarget(in: webView)
             }
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            // The page under the pointer is another one: the link it was over is gone, and the new
+            // page's script starts from none.
+            hover(nil)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

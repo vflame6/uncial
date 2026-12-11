@@ -30,6 +30,7 @@ import UniformTypeIdentifiers
         let intent = ConvertMarkdownIntent()
         intent.file = IntentFile(fileURL: try note())
         intent.format = .pdf
+        intent.outsideImages = false
         let file = try #require(try await intent.perform().value)
         #expect(file.filename == "note.pdf" && file.type == .pdf)
         let document = try #require(PDFDocument(data: file.data))
@@ -57,6 +58,20 @@ import UniformTypeIdentifiers
         settings.loadRemoteContent = true
         let open = try await ConvertMarkdownIntent.convert(IntentFile(fileURL: try note()), to: .html, settings: settings)
         #expect(String(decoding: open.data, as: UTF8.self).contains(HTMLDocument.exportPolicy))
+    }
+
+    /// A shortcut runs with nobody to ask: a picture from outside the file's folder stays out of the
+    /// result unless the action's switch lets it in.
+    @Test func leavesOutsidePicturesOutUnlessTheActionSaysSo() async throws {
+        let suites = PreferenceSuites()
+        defer { suites.removeAll() }
+        let settings = AppSettings(defaults: suites.make(), applyAppearance: false)
+        let secret = try directory.file("pictures/secret.gif", Data(base64Encoded: "R0lGODlhAQABAAAAACw=")!)
+        let file = try directory.file("notes/outside.md", "# Title\n\n![s](\(secret.path))\n")
+        let held = try await ConvertMarkdownIntent.convert(IntentFile(fileURL: file), to: .html, settings: settings)
+        #expect(!String(decoding: held.data, as: UTF8.self).contains("data:image/gif;base64,"))
+        let carried = try await ConvertMarkdownIntent.convert(IntentFile(fileURL: file), to: .html, settings: settings, embedsOutsideImages: true)
+        #expect(String(decoding: carried.data, as: UTF8.self).contains("src=\"data:image/gif;base64,"))
     }
 
     /// Text that comes as data, another action's output, converts under the name it came with; a file

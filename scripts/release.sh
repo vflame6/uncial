@@ -11,6 +11,9 @@
 #   4. Writes the version and the zip's checksum into Casks/uncial.rb, commits the project and the
 #      cask as "chore: release x.y.z", tags vx.y.z and pushes main and the tag atomically.
 #   5. Creates the GitHub release with the zip and checks that GitHub serves the file the cask pins.
+#      Its notes are GitHub's generated list; what CHANGELOG.md says under "## x.y.z" comes first.
+#      Notes written ahead wait under "## Unreleased", and the checks of step 1 refuse a release
+#      while that section holds any: rename it to the version and commit, so they go out with it.
 #
 # A failure before the push puts the project and the cask back and removes the commit and the tag,
 # so the same command starts over. Once the tag is on origin the version is never built again (a new
@@ -28,6 +31,7 @@ built_app=$build_dir/Build/Products/Release/Uncial.app
 dist=$build_dir/dist
 cask=Casks/uncial.rb
 project=uncial.xcodeproj/project.pbxproj
+changelog=CHANGELOG.md
 # What a failure leaves to undo: checking, prepared (project and cask edited), committed, pushed.
 stage=checking
 release_commit=
@@ -112,6 +116,42 @@ check_app() {
 # ditto keeps extended attributes, resource forks and ACLs as AppleDouble `._` entries unless told
 # not to, and unzip(1) writes those out as files inside the bundle, which breaks its signature.
 zip_app() { ditto -c -k --norsrc --noextattr --noacl --keepParent "$1" "$2"; }
+
+# What the changelog says under its "## $2" heading, up to the next "## " heading, without the blank
+# lines around it, as commit $1 has the file (the work tree's for an empty $1). Nothing when there is
+# no such file or section.
+changelog_section() {
+    local text
+    if [ -n "$1" ]; then
+        text=$(git show "$1:$changelog" 2>/dev/null) || return 0
+    else
+        [ -f "$changelog" ] || return 0
+        text=$(<"$changelog")
+    fi
+    awk -v heading="## $2" '
+        $0 == heading { found = 1; next }
+        found && /^## / { exit }
+        found { lines[++count] = $0 }
+        END {
+            first = 1
+            last = count
+            while (first <= last && lines[first] ~ /^[[:space:]]*$/) first++
+            while (last >= first && lines[last] ~ /^[[:space:]]*$/) last--
+            for (i = first; i <= last; i++) print lines[i]
+        }' <<<"$text"
+}
+
+# Creates the GitHub release of the tag with the zip. Its notes are GitHub's generated list, after
+# what the changelog says about the version in the tagged commit, when it says anything.
+create_release() {
+    local notes
+    notes=$(changelog_section "$tag" "$version")
+    if [ -n "$notes" ]; then
+        gh release create "$tag" "$zip" --verify-tag --title "Uncial $version" --generate-notes --notes "$notes"
+    else
+        gh release create "$tag" "$zip" --verify-tag --title "Uncial $version" --generate-notes
+    fi
+}
 
 check_zip() {
     local entries unpacked=$dist/check
@@ -201,7 +241,7 @@ finish() {
         [ "$(sha256 "$zip")" = "$pinned" ] || die "$zip does not match the cask at $tag; release a new version"
         if [ -z "$draft" ]; then
             step "Creating the GitHub release"
-            gh release create "$tag" "$zip" --verify-tag --title "Uncial $version" --generate-notes
+            create_release
         else
             step "Uploading $asset"
             gh release upload "$tag" "$zip"
@@ -223,6 +263,10 @@ release() {
     # Untracked files count: the project's synchronized groups build every file in their folders.
     changes=$(git status --porcelain --untracked-files=normal)
     [ -z "$changes" ] || die "commit or stash these changes first:"$'\n'"$changes"
+    # Notes written ahead of the release go out under the version's name, or not at all.
+    if [ -n "$(changelog_section "" Unreleased)" ]; then
+        die "$changelog has notes under \"## Unreleased\"; rename that heading to \"## $version\", commit, and run again, so the release carries them"
+    fi
     if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
         die "there is a local tag $tag that origin lacks (left by an interrupted run?); delete it with 'git tag -d $tag' and run again"
     fi
@@ -296,7 +340,7 @@ release() {
     stage=pushed
 
     step "Creating the GitHub release"
-    gh release create "$tag" "$zip" --verify-tag --title "Uncial $version" --generate-notes
+    create_release
     verify_asset "$sha"
     stage=released
     finished

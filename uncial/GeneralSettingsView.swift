@@ -1,7 +1,7 @@
 import SwiftUI
 import UncialCore
 
-/// General tab: appearance, theme, custom CSS, Quick Look extension, default app, command line tool, attachments, remote content. Also shown in the Welcome window.
+/// General tab: appearance, theme, custom CSS, Quick Look extension, default app, command line tool, attachments, remote content and the folders trusted with it. Also shown in the Welcome window.
 struct GeneralSettingsView: View {
     @Bindable var settings: AppSettings
     var quickLook: QuickLookExtensionManager
@@ -122,10 +122,36 @@ struct GeneralSettingsView: View {
 
             Section {
                 Toggle("Load images and other files from the web", isOn: $settings.loadRemoteContent)
+                // With the switch on every document loads them; the folders matter while it is off.
+                if !settings.loadRemoteContent {
+                    LabeledContent {
+                        Button("Add…") { addTrustedFolders() }
+                    } label: {
+                        Text("Trusted folders")
+                        Text(Self.trustedFoldersStatus(settings.trustedFolders.paths.count))
+                    }
+                    ForEach(settings.trustedFolders.paths, id: \.self) { path in
+                        LabeledContent {
+                            Button {
+                                settings.trustedFolders = settings.trustedFolders.removing(path)
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Stop trusting this folder")
+                            .accessibilityLabel("Remove \(Self.displayPath(path))")
+                        } label: {
+                            Label(Self.displayPath(path), systemImage: "folder")
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(path)
+                        }
+                    }
+                }
             } header: {
                 Text("Privacy")
             } footer: {
-                Text("Off, a document's references to the web (images, media, style sheets) stay unloaded in the window, in Live Preview and in Quick Look, so opening a file tells no server about it. Links still open in your browser when you click them.")
+                Text(Self.privacyFooter(loadsRemoteContent: settings.loadRemoteContent))
             }
         }
         .formStyle(.grouped)
@@ -171,6 +197,43 @@ struct GeneralSettingsView: View {
         case .homebrew, .taken:
             EmptyView()
         }
+    }
+
+    /// Asks for folders to trust, on a sheet over the settings window.
+    private func addTrustedFolders() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.canCreateDirectories = false
+        panel.prompt = String(localized: "Trust")
+        panel.message = String(localized: "Documents in the folders you choose load images and other files from the web without asking.")
+        let add: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK else { return }
+            settings.trustedFolders = settings.trustedFolders.adding(panel.urls)
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: add)
+        } else {
+            add(panel.runModal())
+        }
+    }
+
+    /// The Trusted folders row's status: how many there are.
+    static func trustedFoldersStatus(_ count: Int) -> String {
+        count == 0 ? String(localized: "None") : count == 1 ? String(localized: "1 folder") : String(localized: "\(count) folders")
+    }
+
+    /// A folder's path as a row shows it, `~` for the home folder.
+    static func displayPath(_ path: String, home: String = NSHomeDirectory()) -> String {
+        path == home ? "~" : path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+    }
+
+    /// The Privacy footer: what the switch does as it stands.
+    static func privacyFooter(loadsRemoteContent: Bool) -> String {
+        loadsRemoteContent
+            ? String(localized: "Every document loads the images, media and style sheets it names on the web, in the window, in Live Preview and in Quick Look. Their servers learn that the file was opened, and from where.")
+            : String(localized: "A document's references to the web (images, media, style sheets) stay unloaded in the window, in Live Preview and in Quick Look, so opening a file tells no server about it. The window says when it held something back and offers to load it for that document; documents in a trusted folder load it without asking. Links still open in your browser when you click them.")
     }
 
     /// The Custom CSS row's status: how much the user's stylesheet holds.

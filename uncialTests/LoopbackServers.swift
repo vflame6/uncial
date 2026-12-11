@@ -3,7 +3,8 @@ import Network
 
 /// An HTTP server on 127.0.0.1 for loader tests. A route answers a GET the way its `Reply` says:
 /// a whole body, a body streamed in chunks (up to a length or until the client goes), or the headers
-/// and a few bytes followed by nothing. It counts the body bytes each path put on the wire.
+/// and a few bytes followed by nothing. It counts the requests for each path and the body bytes each
+/// put on the wire.
 final class LoopbackHTTPServer: @unchecked Sendable {
     enum Reply: Sendable {
         case body(contentType: String, Data)
@@ -19,6 +20,7 @@ final class LoopbackHTTPServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "uncial-tests-http")
     private let lock = NSLock()
     private var sentBytes: [String: Int] = [:]
+    private var requestCounts: [String: Int] = [:]
     private var connections: [NWConnection] = []
 
     var port: UInt16 { listener.port?.rawValue ?? 0 }
@@ -38,6 +40,16 @@ final class LoopbackHTTPServer: @unchecked Sendable {
     /// The body bytes sent for `path` so far, all connections together.
     func sent(_ path: String) -> Int {
         lock.withLock { sentBytes[path, default: 0] }
+    }
+
+    /// How many requests came for `path` so far, answered or not.
+    func requests(_ path: String) -> Int {
+        lock.withLock { requestCounts[path, default: 0] }
+    }
+
+    /// How many requests came at all.
+    var requestCount: Int {
+        lock.withLock { requestCounts.values.reduce(0, +) }
     }
 
     func start() async {
@@ -75,6 +87,7 @@ final class LoopbackHTTPServer: @unchecked Sendable {
             if let end = buffer.range(of: Data("\r\n\r\n".utf8)) {
                 let head = String(decoding: buffer[..<end.lowerBound], as: UTF8.self)
                 let path = head.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+                self.lock.withLock { self.requestCounts[path, default: 0] += 1 }
                 self.respond(to: path, on: connection)
             } else if error == nil, !isComplete {
                 self.receiveRequest(on: connection, buffer: buffer)

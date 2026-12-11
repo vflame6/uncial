@@ -82,13 +82,16 @@ import Testing
     }
 
     /// Quick Look has no content rule list: with remote content off its page carries a policy that
-    /// allows no load from the web at all, whatever the HTML says.
-    @Test func offlineDocumentsCarryAContentSecurityPolicy() {
+    /// allows no load from the web at all, whatever the HTML says, and with it on one that still lets
+    /// no script of the document run. The window's page has the web view's own settings instead.
+    @Test func quickLooksPageCarriesAContentSecurityPolicy() {
         let renderer = MarkdownRenderer()
         let offline = renderer.renderDocument("# T", title: "t")
         #expect(offline.contains(#"<meta http-equiv="Content-Security-Policy" content="\#(HTMLDocument.offlinePolicy)">"#))
         #expect(HTMLDocument.offlinePolicy.contains("default-src 'none'") && HTMLDocument.offlinePolicy.contains("base-uri 'none'"))
-        #expect(!renderer.renderDocument("# T", title: "t", remoteContent: true).contains("Content-Security-Policy"))
+        let online = renderer.renderDocument("# T", title: "t", remoteContent: true)
+        #expect(online.contains(#"<meta http-equiv="Content-Security-Policy" content="\#(HTMLDocument.exportPolicy)">"#))
+        #expect(HTMLDocument.exportPolicy.contains("script-src 'none'"))
         #expect(!HTMLDocument.wrap(body: "", title: "t").contains("Content-Security-Policy"))
     }
 
@@ -101,6 +104,31 @@ import Testing
         #expect(renderer.renderBody(markdown, remoteContent: true).contains(#"<img src="https://x.test/a.png" alt="a" />"#))
         #expect(renderer.renderDocument(markdown, title: "t", remoteContent: true).contains(#"<img src="https://x.test/a.png""#))
         #expect(renderer.renderDocument(markdown, title: "t").contains("data-blocked-src"))
+    }
+
+    /// The window says that remote content was blocked when the count is above zero: every renamed
+    /// attribute and every style that named the web counts, links and local files do not, and neither
+    /// does a refresh, which loads nothing.
+    @Test func countsWhatItDisarms() {
+        #expect(RemoteContent.blocking(in: "plain text").count == 0)
+        #expect(RemoteContent.blocking(in: #"<img src="a.png"><a href="https://x.test">l</a><img src="data:image/png;base64,AAAA">"#).count == 0)
+        #expect(RemoteContent.blocking(in: #"<img src="https://x.test/a.png">"#).count == 1)
+        #expect(RemoteContent.blocking(in: #"<img src="https://x.test/a.png" srcset="https://x.test/b.png 2x"><video poster="//x.test/p.jpg"></video>"#).count == 3)
+        let styles = #"<div style="background: url(https://x.test/b.png)"></div><div style="background: url(ht\74p://x.test/e.png)"></div><div style="color: red"></div>"#
+        #expect(RemoteContent.blocking(in: styles).count == 2)
+        #expect(RemoteContent.blocking(in: #"<meta http-equiv="refresh" content="0;url=https://x.test">"#).count == 0)
+        let blocked = RemoteContent.blocking(in: #"<img src="https://x.test/a.png">"#)
+        #expect(blocked.html == RemoteContent.block(in: #"<img src="https://x.test/a.png">"#))
+    }
+
+    /// The renderer hands the count on with the page, and it is zero for a page that may load.
+    @Test func rendererReportsWhatItBlocked() {
+        let renderer = MarkdownRenderer()
+        let markdown = "![a](https://x.test/a.png) ![b](https://x.test/b.png) [l](https://x.test) ![c](local.png)"
+        #expect(renderer.render(markdown).blockedRemoteReferences == 2)
+        #expect(renderer.render(markdown, remoteContent: true).blockedRemoteReferences == 0)
+        #expect(renderer.render("# Nothing remote").blockedRemoteReferences == 0)
+        #expect(renderer.render(markdown).html == renderer.renderBody(markdown))
     }
 
     /// A page leaving the app keeps its resources, but a refresh (or a cookie or policy header) loses

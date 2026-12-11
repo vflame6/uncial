@@ -602,6 +602,37 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
         #expect(opened.count == 1)
     }
 
+    /// The pointer over a rendered link says where a click would go, whatever the link's text says: a
+    /// click follows a link in Live Preview. Off the link it says nothing, and neither does the caret's
+    /// own line, which is source.
+    @Test func thePointerOverALinkSaysWhereItLeads() throws {
+        let text = "[your bank](https://evil.example/login) and [a note](other.md) and [here](#far) or [apple.com](https://аpple.com/id)\n\nplain text\n"
+        let source = text as NSString
+        let inline = editor(text, presentation: .inline, caret: source.length, width: 700) {
+            $0.baseURL = URL(fileURLWithPath: "/tmp/uncial-notes", isDirectory: true)
+        }
+        let layoutManager = try #require(inline.layoutManager)
+        func point(in word: String, offset: Int = 1) -> NSPoint {
+            let glyph = layoutManager.glyphIndexForCharacter(at: source.range(of: word).location + offset)
+            let rect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: inline.textContainer!)
+            return NSPoint(x: rect.midX + inline.textContainerOrigin.x, y: rect.midY + inline.textContainerOrigin.y)
+        }
+        #expect(inline.linkTarget(at: point(in: "your bank")) == "https://evil.example/login")
+        #expect(inline.linkTarget(at: point(in: "a note")) == "/tmp/uncial-notes/other.md")
+        #expect(inline.linkTarget(at: point(in: "here")) == "#far")
+        // A host spelled with a look-alike letter (a Cyrillic а) is named in its ASCII form.
+        #expect(inline.linkTarget(at: point(in: "apple.com")) == "https://xn--pple-43d.com/id")
+        #expect(inline.linkTarget(at: point(in: " and ", offset: 2)) == nil)
+        #expect(inline.linkTarget(at: point(in: "plain")) == nil)
+        #expect(inline.linkTarget(at: NSPoint(x: 690, y: 190)) == nil)
+        inline.setSelectedRange(NSRange(location: 3, length: 0))
+        layoutManager.ensureLayout(for: inline.textContainer!)
+        #expect(inline.linkTarget(at: point(in: "your bank")) == nil)
+        // The source look has no links to follow.
+        let raw = editor(text, presentation: .source, caret: source.length, width: 700)
+        #expect(raw.linkTarget(at: NSPoint(x: 60, y: 10)) == nil)
+    }
+
     /// With line numbers Live Preview has no gutter of its own: the numbers stand where the page has
     /// them, in the text's left margin, and the lines start where the page's do, its gutter's 4.5 em in.
     @Test func lineNumbersStandInThePagesMargin() throws {

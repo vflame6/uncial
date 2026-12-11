@@ -55,10 +55,26 @@ final class DocumentViewModel {
         didSet { if autosaves != oldValue { saveNow() } }
     }
 
-    /// Whether the rendered page may reference the web (`AppSettings.loadRemoteContent`); off, the
-    /// renderer disarms such references, and the web view blocks the loads on top of that.
+    /// Whether the rendered page may reference the web: the one answer `RemoteContentPolicy` gives for
+    /// this window (the app's setting, a trusted folder, or the reader's word below), which
+    /// `DocumentView` hands here, to the web view and to the editor alike. Off, the renderer disarms
+    /// such references, and the web view blocks the loads on top of that.
     var remoteContent = false {
         didSet { if remoteContent != oldValue { render() } }
+    }
+
+    /// How many references to the web the page's last render disarmed (`RemoteContent.blocking`): above
+    /// zero, the window says so above its panes and offers to load them for this document.
+    private(set) var blockedRemoteReferences = 0
+
+    /// The reader asked for this document's remote content (the bar's button). It holds for this
+    /// window while it is open, and for no other document.
+    private(set) var loadsRemoteContentForThisDocument = false
+
+    /// Load for This Document: the page is rendered again with its references to the web as written.
+    func loadRemoteContentForThisDocument() {
+        loadsRemoteContentForThisDocument = true
+        remoteContent = true
     }
 
     /// Where an image that is not where the document says is looked for (`AppSettings.attachmentSearch`).
@@ -177,6 +193,7 @@ final class DocumentViewModel {
         saveTask?.cancel()
         saveTask = nil
         body = ""
+        blockedRemoteReferences = 0
         if let terminationObserver {
             NotificationCenter.default.removeObserver(terminationObserver)
             self.terminationObserver = nil
@@ -534,12 +551,13 @@ final class DocumentViewModel {
                 let kept = Set(MermaidRenderer.unsupportedFences(in: saved))
                 await DiagramWebRenderer.shared.keepForQuickLook(sources.filter(kept.contains), theme: theme)
             }
-            let body = renderer.renderBody(text, baseURL: baseURL, sourcePositions: true, diagrams: diagrams, remoteContent: remoteContent, attachments: attachments)
+            let page = renderer.render(text, baseURL: baseURL, sourcePositions: true, diagrams: diagrams, remoteContent: remoteContent, attachments: attachments)
             let statistics = DocumentStatistics(text: text)
             let headings = MarkdownOutline.headings(in: text)
             await MainActor.run { [weak self] in
                 guard let self, self.generation == generation else { return }
-                self.body = body
+                self.body = page.html
+                self.blockedRemoteReferences = page.blockedRemoteReferences
                 self.statistics = statistics
                 self.headings = headings
             }

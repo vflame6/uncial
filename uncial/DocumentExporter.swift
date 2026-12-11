@@ -15,6 +15,10 @@ nonisolated struct ExportSnapshot: Sendable {
     var isUntitled = false
     /// What text that came without a file is called (a Shortcuts action's input).
     var name: String?
+    /// Whether the page carries pictures from outside the document's folder and its attachments folders
+    /// too (`ImageInliner`). Off until the reader says so: a document can name any picture on the disk,
+    /// at a size nobody notices, and an export is handed on.
+    var embedsOutsideImages = false
 
     /// The document's file name, where the export panel's name starts.
     var fileName: String { isUntitled ? UntitledDocuments.fileName : fileURL?.lastPathComponent ?? name ?? UntitledDocuments.fileName }
@@ -42,19 +46,38 @@ final class DocumentExporter {
         DocumentExporter.showAlert(error, window)
     }
 
-    /// Asks where and in which format (the one chosen last comes first), then exports.
+    /// Asks where and in which format (the one chosen last comes first), then exports. Pictures the
+    /// document shows from outside its own folders are listed in the panel, which asks whether they go
+    /// along; they stay out unless its box is checked.
     func run(_ snapshot: ExportSnapshot, settings: AppSettings, window: NSWindow?) {
         guard !isRunning else { return }
         isRunning = true
-        let export = ExportPanel(format: settings.exportFormat, documentName: snapshot.fileName, directory: snapshot.directory)
-        export.begin(on: window) { [self] choice in
-            guard let choice else {
-                isRunning = false
-                return
+        Task {
+            let outside = await Self.outsideImages(of: snapshot)
+            let export = ExportPanel(format: settings.exportFormat, documentName: snapshot.fileName, directory: snapshot.directory, outsideImages: outside)
+            export.begin(on: window) { [self] choice in
+                guard let choice else {
+                    isRunning = false
+                    return
+                }
+                settings.exportFormat = choice.format
+                var snapshot = snapshot
+                snapshot.embedsOutsideImages = choice.includesOutsideImages
+                Task { await self.export(snapshot, as: choice.format, to: choice.url, window: window) }
             }
-            settings.exportFormat = choice.format
-            Task { await self.export(snapshot, as: choice.format, to: choice.url, window: window) }
         }
+    }
+
+    /// The picture files `snapshot`'s document shows that lie outside its folder and its attachments
+    /// folders: what an export or a print leaves out unless the reader says otherwise. Read off the
+    /// main actor, from what cmark makes of the text, so it is there before a panel opens.
+    static func outsideImages(of snapshot: ExportSnapshot) async -> [URL] {
+        guard let file = snapshot.fileURL else { return [] }
+        let text = snapshot.text
+        let attachments = snapshot.attachments
+        return await Task.detached(priority: .userInitiated) {
+            MarkdownRenderer().outsideImages(in: text, baseURL: file, attachments: attachments)
+        }.value
     }
 
     /// Writes `snapshot` to `url`; a failure goes to `reportError`.
@@ -71,7 +94,10 @@ final class DocumentExporter {
     /// Renders `snapshot` to leave the app and writes it: an HTML page that follows its reader's light
     /// or dark with this Mac's system colors (other browsers know none of WebKit's), or a light PDF.
     /// Diagrams only mermaid.js draws come from the diagram stage first, as for the window's page.
-    static func write(_ snapshot: ExportSnapshot, as format: ExportFormat, to url: URL) async throws {
+    /// Returns the pictures from outside the document's folders that were left out: all of them unless
+    /// the snapshot `embedsOutsideImages`.
+    @discardableResult
+    static func write(_ snapshot: ExportSnapshot, as format: ExportFormat, to url: URL) async throws -> [URL] {
         // Off the main actor, as the window's render does it (PERF-8): beautiful-mermaid lays a large
         // flowchart out for a second and more, and a context first made on the main thread leaves its
         // collector's timers there, where they wait out every later layout (probed 2026-09-29).
@@ -80,17 +106,19 @@ final class DocumentExporter {
         let diagrams = sources.isEmpty ? [:] : await DiagramWebRenderer.shared.render(sources, theme: snapshot.theme)
         let appearance: PageAppearance = format == .pdf ? .light : .system
         let systemColors = format == .html ? SystemColorResolver.current() : nil
-        let html = await Task.detached(priority: .userInitiated) {
-            MarkdownRenderer().renderExport(snapshot.text, title: snapshot.title, baseURL: snapshot.fileURL, theme: snapshot.theme, diagrams: diagrams,
-                                            remoteContent: snapshot.remoteContent, attachments: snapshot.attachments,
-                                            appearance: appearance, systemColors: systemColors, customCSS: snapshot.customCSS)
+        let page = await Task.detached(priority: .userInitiated) {
+            MarkdownRenderer().exportPage(snapshot.text, title: snapshot.title, baseURL: snapshot.fileURL, theme: snapshot.theme, diagrams: diagrams,
+                                          remoteContent: snapshot.remoteContent, attachments: snapshot.attachments,
+                                          appearance: appearance, systemColors: systemColors, customCSS: snapshot.customCSS,
+                                          embedsOutsideImages: snapshot.embedsOutsideImages)
         }.value
         switch format {
         case .html:
-            try Data(html.utf8).write(to: url, options: .atomic)
+            try Data(page.html.utf8).write(to: url, options: .atomic)
         case .pdf:
-            try await PDFExporter().write(html: html, title: snapshot.title, remoteContent: snapshot.remoteContent, to: url)
+            try await PDFExporter().write(html: page.html, title: snapshot.title, remoteContent: snapshot.remoteContent, to: url)
         }
+        return page.omittedImages
     }
 
     /// Tells the user a print failed; tests listen here instead.
@@ -102,13 +130,30 @@ final class DocumentExporter {
         try await DocumentPrinter().print(snapshot, on: window)
     }
 
+    /// Asks whether the pictures a document shows from outside its own folders go onto the printed
+    /// pages (the document's name comes along); tests answer in its place.
+    @ObservationIgnored var askAboutOutsideImages: @MainActor ([URL], String, NSWindow?) async -> OutsideImages.Answer = { images, name, window in
+        await OutsideImages.ask(about: images, in: name, on: window)
+    }
+
     /// File ▸ Print…: the document's numbered PDF, as an export writes it, through the print panel on a
-    /// sheet over `window`. One at a time with exports: both wait on `isRunning`.
+    /// sheet over `window`. One at a time with exports: both wait on `isRunning`. The print panel saves
+    /// a PDF too, so pictures from outside the document's folders are asked about first, as an export
+    /// asks in its panel.
     func print(_ snapshot: ExportSnapshot, window: NSWindow?) {
         guard !isRunning else { return }
         isRunning = true
         Task {
             defer { isRunning = false }
+            var snapshot = snapshot
+            let outside = await Self.outsideImages(of: snapshot)
+            if !outside.isEmpty {
+                switch await askAboutOutsideImages(outside, snapshot.fileName, window) {
+                case .cancel: return
+                case .include: snapshot.embedsOutsideImages = true
+                case .leaveOut: break
+                }
+            }
             do {
                 try await printDocument(snapshot, window)
             } catch {

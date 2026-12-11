@@ -84,6 +84,118 @@ import WebKit
         #expect(listener.connections > 0)
     }
 
+    private static let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")!
+
+    /// A page with a remote image, shown as a fresh install shows it, asks no server for the image;
+    /// the reader's click (Load for This Document: the page rendered for the web, the view let onto it)
+    /// asks once.
+    @Test func aRemoteImageIsAskedForOnlyOnceTheReaderAllowsIt() async throws {
+        let server = try LoopbackHTTPServer(routes: ["/pic.png": .body(contentType: "image/png", Self.png)])
+        await server.start()
+        defer { server.stop() }
+        let markdown = "<p id=\"p\">text</p>\n\n![pic](\(server.url("/pic.png").absoluteString))\n"
+        let renderer = MarkdownRenderer()
+        let (webView, coordinator) = preview()
+        let held = renderer.render(markdown, remoteContent: false)
+        #expect(held.blockedRemoteReferences == 1)
+        coordinator.show(body: held.html, title: "t", theme: .macOS, baseURL: nil, remoteContent: false)
+        #expect(try await answer(of: paragraph, in: webView) == "text")
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(server.requestCount == 0)
+        // The click.
+        let loaded = renderer.render(markdown, remoteContent: true)
+        #expect(loaded.blockedRemoteReferences == 0)
+        coordinator.show(body: loaded.html, title: "t", theme: .macOS, baseURL: nil, remoteContent: true)
+        for _ in 0..<80 where server.requests("/pic.png") == 0 {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(server.requests("/pic.png") == 1 && server.requestCount == 1)
+    }
+
+    /// The rule list alone keeps a page off the web, whatever its HTML says: the same image, not
+    /// disarmed by the renderer, is still not asked for while remote content is off.
+    @Test func theRuleListHoldsWithoutTheRenderersPass() async throws {
+        let server = try LoopbackHTTPServer(routes: ["/pic.png": .body(contentType: "image/png", Self.png)])
+        await server.start()
+        defer { server.stop() }
+        let (webView, coordinator) = preview()
+        coordinator.show(body: "<p id=\"p\">text</p><img src=\"\(server.url("/pic.png").absoluteString)\">", title: "t", theme: .macOS, baseURL: nil, remoteContent: false)
+        #expect(try await answer(of: paragraph, in: webView) == "text")
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(server.requestCount == 0)
+    }
+
+    /// The page says which link the pointer is over, and the window shows where it leads: the
+    /// destination itself, whatever the link's text says; a file by its path, a place in the page by
+    /// its name, nothing once the pointer is off the link.
+    @Test func thePageReportsTheLinkUnderThePointer() async throws {
+        let coordinator = WebView.Coordinator()
+        let webView = WebView.makeWebView(coordinator: coordinator, frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        var reported: [String?] = []
+        coordinator.onHoverLink = { reported.append($0) }
+        let body = "<p id=\"p\">read</p><p><a id=\"web\" href=\"https://evil.example/login?next=1\">your bank</a> "
+            + "<a id=\"file\" href=\"other%20note.md\">a note</a> <a id=\"here\" href=\"#part\"><b id=\"bold\">a part</b></a> <span id=\"plain\">plain</span> "
+            + "<a id=\"alike\" href=\"https://аpple.com/login\">apple.com</a></p>"
+        coordinator.show(body: body, title: "t", theme: .macOS, baseURL: URL(fileURLWithPath: "/tmp/uncial-notes", isDirectory: true), remoteContent: false)
+        #expect(try await answer(of: paragraph, in: webView) == "read")
+        func move(_ event: String, on id: String) async {
+            _ = try? await webView.evaluateJavaScript("document.getElementById('\(id)').dispatchEvent(new MouseEvent('\(event)', { bubbles: true })); 0")
+        }
+        await move("mouseover", on: "web")
+        await eventually { reported.last == "https://evil.example/login?next=1" }
+        #expect(reported.last == "https://evil.example/login?next=1")
+        await move("mouseover", on: "file")
+        await eventually { reported.last == "/tmp/uncial-notes/other note.md" }
+        #expect(reported.last == "/tmp/uncial-notes/other note.md")
+        // An element inside the link is the link's.
+        await move("mouseover", on: "bold")
+        await eventually { reported.last == "#part" }
+        #expect(reported.last == "#part")
+        // A host spelled with a look-alike letter (a Cyrillic а) is named in its ASCII form.
+        await move("mouseover", on: "alike")
+        await eventually { reported.last == "https://xn--pple-43d.com/login" }
+        #expect(reported.last == "https://xn--pple-43d.com/login")
+        await move("mouseover", on: "plain")
+        await eventually { reported.last == .some(nil) }
+        #expect(reported.last == .some(nil))
+        // The pointer leaves the page from a link.
+        await move("mouseover", on: "web")
+        await eventually { reported.last == "https://evil.example/login?next=1" }
+        await move("mouseout", on: "web")
+        await eventually { reported.last == .some(nil) }
+        #expect(reported.last == .some(nil) && reported.count == 7)
+    }
+
+    /// Nothing a document brings runs in the window: not a script element (which the renderer's tag
+    /// filter would have shown as text, were it asked), not an event handler on a picture that fails or
+    /// on an element as it loads, not a `javascript:` link that is followed. The page is the app's own
+    /// web view, where page JavaScript is off; the app's own scripts still answer.
+    @Test func aDocumentsScriptNeverRuns() async throws {
+        let coordinator = WebView.Coordinator()
+        let webView = WebView.makeWebView(coordinator: coordinator, frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let ran = "document.getElementById('p').innerText = 'ran'"
+        let body = """
+        <p id="p">untouched</p>
+        <script>\(ran)</script>
+        <img src="data:image/png;base64,broken" onerror="\(ran)">
+        <svg width="10" height="10" onload="\(ran)"><rect width="10" height="10"/></svg>
+        <details open ontoggle="\(ran)"><summary>s</summary>d</details>
+        <a id="link" href="javascript:void(\(ran))">link</a>
+        """
+        coordinator.show(body: body, title: "t", theme: .macOS, baseURL: nil, remoteContent: false)
+        #expect(try await answer(of: paragraph, in: webView) == "untouched")
+        _ = try? await webView.evaluateJavaScript("document.getElementById('link').click(); 0")
+        try await Task.sleep(for: .milliseconds(700))
+        #expect((try? await webView.evaluateJavaScript(paragraph) as? String) == "untouched")
+        #expect(webView.configuration.defaultWebpagePreferences.allowsContentJavaScript == false)
+        // The same body in a web view as WebKit makes one, where a page's scripts do run: the paragraph
+        // is rewritten, so the page above was not left alone for want of anything that could run.
+        let permissive = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        permissive.loadHTMLString(HTMLDocument.wrap(body: body, title: "t"), baseURL: nil)
+        #expect(try await answer(of: "document.getElementById('p') && document.getElementById('p').innerText == 'ran' ? 'ran' : ''", in: permissive) == "ran")
+    }
+
     @Test func blockerCompilesOnce() async {
         let first = await RemoteContentBlocker.shared.ruleList()
         let second = await RemoteContentBlocker.shared.ruleList()

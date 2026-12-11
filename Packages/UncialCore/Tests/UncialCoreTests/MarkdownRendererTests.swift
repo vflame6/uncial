@@ -253,6 +253,40 @@ import Testing
         #expect(!hidden.contains(#"" http-equiv="refresh""#) && hidden.contains(#"data-blocked-http-equiv="refresh""#))
     }
 
+    /// An export embeds the document's own pictures and leaves out one from elsewhere on the disk, however
+    /// small the document shows it, until its reader allows it; the list of those is there before the
+    /// page is rendered. The window's page carries them all.
+    @Test func exportsEmbedOnlyTheDocumentsOwnPictures() throws {
+        let gif = Data(base64Encoded: "R0lGODlhAQABAAAAACw=")!
+        try directory.file("notes/dot.gif", gif)
+        let secret = try directory.file("pictures/secret.gif", gif)
+        let document = directory.url("notes/note.md")
+        let markdown = """
+        ---
+        title: Note
+        ---
+
+        ![own](dot.gif)
+
+        ![named](\(secret.path))
+
+        <img src="../pictures/secret.gif" width="1" height="1">
+        """
+        func embedded(_ html: String) -> Int { html.components(separatedBy: "data:image/gif;base64,").count - 1 }
+        let page = renderer.exportPage(markdown, title: "t", baseURL: document)
+        #expect(embedded(page.html) == 1)
+        #expect(page.html.contains(#"data-outside-src="\#(secret.path)""#) && page.html.contains(#"data-outside-src="../pictures/secret.gif""#))
+        #expect(page.omittedImages.map(\.lastPathComponent) == ["secret.gif"])
+        #expect(renderer.renderExport(markdown, title: "t", baseURL: document) == page.html)
+        #expect(renderer.outsideImages(in: markdown, baseURL: document) == page.omittedImages)
+        #expect(renderer.outsideImages(in: "![own](dot.gif)", baseURL: document).isEmpty)
+        #expect(renderer.outsideImages(in: markdown, baseURL: nil).isEmpty)
+        let allowed = renderer.exportPage(markdown, title: "t", baseURL: document, embedsOutsideImages: true)
+        #expect(embedded(allowed.html) == 3 && allowed.omittedImages.isEmpty)
+        let window = renderer.render(markdown, baseURL: document)
+        #expect(embedded(window.html) == 3 && window.omittedImages.isEmpty)
+    }
+
     /// For other browsers the macOS theme's system colors become the variables `systemColors` gives;
     /// paper keeps WebKit's own, fixed light.
     @Test func exportPageCarriesSystemColors() {

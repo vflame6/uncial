@@ -1,6 +1,6 @@
 /// The app-authored JavaScript the preview runs. Page scripts stay disabled; these are injected
 /// through `WKUserScript` / `evaluateJavaScript`: they read layout to keep scrolling in sync, count
-/// matches for the find bar, and put a copy button on code blocks.
+/// matches for the find bar, put a copy button on code blocks, and say which link the pointer is over.
 nonisolated enum PreviewScripts {
     static let messageHandlerName = "uncialScroll"
 
@@ -133,6 +133,41 @@ nonisolated enum PreviewScripts {
 
     /// Gives the code blocks of a body that was just swapped in their copy buttons.
     static let refreshCopyButtons = "if (window.__uncialCopyButtons) { window.__uncialCopyButtons(); }"
+
+    /// The message handler the page posts the link under the pointer to.
+    static let hoverHandlerName = "uncialHover"
+
+    /// Posts the destination of the link the pointer is over to the `uncialHover` handler, as the page
+    /// resolved it (`a.href`: absolute, the host in its ASCII form), and an empty text when the pointer
+    /// leaves the link or the page; each change once. The window shows it, so a link's text cannot hide
+    /// where a click would go. It listens on the document, which a body swap leaves in place; the link
+    /// under the pointer goes with the old body without an event, so `forgetHover` runs after a swap.
+    static let linkHover = #"""
+    (function () {
+      if (window.__uncialHover) { return; }
+      window.__uncialHover = function () { report(''); };
+      var last = '';
+      function report(href) {
+        href = href || '';
+        if (href === last) { return; }
+        last = href;
+        window.webkit.messageHandlers.uncialHover.postMessage(href);
+      }
+      function link(node) {
+        return node && node.closest ? node.closest('a[href]') : null;
+      }
+      document.addEventListener('mouseover', function (event) {
+        var found = link(event.target);
+        report(found ? found.href : '');
+      }, true);
+      document.addEventListener('mouseout', function (event) {
+        if (!event.relatedTarget) { report(''); }
+      }, true);
+    })();
+    """#
+
+    /// Says that the pointer is over no link, until it moves over one again.
+    static let forgetHover = "if (window.__uncialHover) { window.__uncialHover(); }"
 
     /// Number of occurrences of `query` in the page's visible text (the find bar's count), folded the way
     /// `WKWebView.find` matches: case, diacritics and ß ignored, so the count and the matches it selects

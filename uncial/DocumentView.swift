@@ -9,6 +9,8 @@ struct DocumentView: View {
     @State private var windowHandle = DocumentWindowHandle()
     @State private var previewFind = PreviewFindController()
     @State private var exporter = DocumentExporter()
+    /// Where the link under the pointer leads, in the preview or in Live Preview.
+    @State private var hover = LinkHover()
     /// The token of the last `uncial` request applied (`DocumentViewModel.presentation`), and the line
     /// it asks for until the panes of its mode are there.
     @State private var appliedPresentation = 0
@@ -26,7 +28,7 @@ struct DocumentView: View {
                                       isLossy: document.isLossy, theme: settings.theme, starts: false)
         model.autosaves = settings.autosave
         model.externalChangePolicy = settings.externalChangePolicy
-        model.remoteContent = settings.loadRemoteContent
+        model.remoteContent = settings.loadsRemoteContent(for: fileURL)
         model.attachmentSearch = settings.attachmentSearch
         _model = State(initialValue: model)
         let preferred = settings.defaultEditorMode
@@ -35,22 +37,44 @@ struct DocumentView: View {
         self.settings = settings
     }
 
+    /// Whether this window's document loads from the web: one answer (`RemoteContentPolicy`) for the
+    /// renderer, the page and the editor's pictures alike. The setting lets every document, or the file
+    /// lies in a trusted folder, or the reader asked for it in this window.
+    private var remoteContent: Bool {
+        RemoteContentPolicy.allows(file: model.fileURL, setting: settings.loadRemoteContent,
+                                   override: model.loadsRemoteContentForThisDocument, trusted: settings.trustedFolders)
+    }
+
+    /// The outline, beside the panes in every mode (View ▸ Show Outline), and the panes. Where the link
+    /// under the pointer leads stands in the corner while the status bar, which says it otherwise, is hidden.
+    private var panes: some View {
+        HStack(spacing: 0) {
+            if settings.showOutline {
+                OutlineView(headings: model.headings, sync: sync) { reveal($0) }
+                Divider()
+            }
+            SplitPanes(showsLeading: mode.showsEditor, showsTrailing: mode.showsPreview, ratio: settings.splitRatio) {
+                editor
+            } trailing: {
+                preview
+            }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if !settings.showStatusBar {
+                LinkTargetBubble(hover: hover)
+            }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // A closed window's panes go, and with them the web view's WebContent process (STAB-5).
             if model.isOpen {
-                HStack(spacing: 0) {
-                    // The outline, beside the panes in every mode (View ▸ Show Outline).
-                    if settings.showOutline {
-                        OutlineView(headings: model.headings, sync: sync) { reveal($0) }
-                        Divider()
-                    }
-                    SplitPanes(showsLeading: mode.showsEditor, showsTrailing: mode.showsPreview, ratio: settings.splitRatio) {
-                        editor
-                    } trailing: {
-                        preview
-                    }
+                // The page was kept off the web: the window says so, and offers to load it for this document.
+                if model.blockedRemoteReferences > 0 {
+                    RemoteContentBar(count: model.blockedRemoteReferences) { model.loadRemoteContentForThisDocument() }
                 }
+                panes
             }
             // A failed save or reload, whatever panes are showing (Read Only has no editor to show it under).
             if let problem = model.problem {
@@ -63,7 +87,7 @@ struct DocumentView: View {
                     .background(.bar)
             }
             if settings.showStatusBar {
-                StatusBarView(mode: mode, statistics: model.statistics)
+                StatusBarView(mode: mode, statistics: model.statistics, hover: hover)
             }
         }
         .frame(minWidth: (mode == .split ? 600 : 480) + (settings.showOutline ? OutlineView.width + 1 : 0), minHeight: 320)
@@ -113,6 +137,8 @@ struct DocumentView: View {
                 model.saveIfAutomatic()
             }
             previewFind.hide()
+            // The pane the pointer was over may be gone, and nothing reports leaving it.
+            hover.target = nil
             sync.panesDidChange(editor: (old.showsEditor, new.showsEditor), preview: (old.showsPreview, new.showsPreview))
             updateSync()
             revealRequestedLine()
@@ -122,7 +148,7 @@ struct DocumentView: View {
         .onChange(of: settings.theme) { model.theme = settings.theme }
         .onChange(of: settings.autosave) { model.autosaves = settings.autosave }
         .onChange(of: settings.externalChangePolicy) { model.externalChangePolicy = settings.externalChangePolicy }
-        .onChange(of: settings.loadRemoteContent) { model.remoteContent = settings.loadRemoteContent }
+        .onChange(of: remoteContent, initial: true) { model.remoteContent = remoteContent }
         .onChange(of: settings.attachmentSearch) { model.attachmentSearch = settings.attachmentSearch }
         .onChange(of: fileURL) { model.relocate(to: fileURL) }
         .onAppear {
@@ -205,13 +231,14 @@ struct DocumentView: View {
             presentation: mode.presentation,
             readableWidth: settings.readableLineWidth,
             baseURL: model.fileURL?.deletingLastPathComponent(),
-            loadsRemoteImages: settings.loadRemoteContent,
+            loadsRemoteImages: remoteContent,
             attachmentSearch: settings.attachmentSearch,
             attachmentDestination: settings.attachmentDestination,
             scrollTarget: sync.editorTarget,
             handle: editorHandle,
             onChange: { model.updateText($0) },
-            onScroll: { sync.editorDidScroll(toLine: $0) }
+            onScroll: { sync.editorDidScroll(toLine: $0) },
+            onHoverLink: { hover.target = $0 }
         )
     }
 
@@ -236,12 +263,13 @@ struct DocumentView: View {
                 textScale: settings.textScale,
                 lineNumbers: settings.showLineNumbers,
                 baseURL: model.fileURL?.deletingLastPathComponent(),
-                remoteContent: settings.loadRemoteContent,
+                remoteContent: remoteContent,
                 customCSS: settings.customCSS,
                 attachments: settings.attachmentSearch,
                 handle: previewFind.handle,
                 scrollTarget: sync.previewTarget,
-                onScroll: { sync.previewDidReport(line: $0) }
+                onScroll: { sync.previewDidReport(line: $0) },
+                onHoverLink: { hover.target = $0 }
             )
         }
     }

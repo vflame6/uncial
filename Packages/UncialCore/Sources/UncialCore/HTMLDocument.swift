@@ -4,8 +4,9 @@ public enum HTMLDocument {
     /// script, fonts only from `data:`, no base URL, no form target.
     public static let offlinePolicy = "default-src 'none'; img-src data: file:; media-src data: file:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'"
 
-    /// The Content-Security-Policy of a page that leaves the app with remote content on (File ▸ Export):
-    /// the browser that opens it may load from the web but runs no script from the document, embeds no
+    /// The Content-Security-Policy of a page that may load from the web and is shown by something other
+    /// than the app's own web view: an export (File ▸ Export) and Quick Look's page, with remote content
+    /// on. Whatever shows it may load from the web but runs no script from the document, embeds no
     /// plugin, takes no base URL and sends no form. With remote content off, `offlinePolicy` instead.
     public static let exportPolicy = "script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
 

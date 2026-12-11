@@ -7,7 +7,8 @@
 #   uncial --wait FILE...           returns once the files' windows are closed (EDITOR, git's core.editor)
 #   uncial --mode MODE FILE...      opens in a mode: read, live, split or raw
 #   uncial --line N FILE...         opens at line N
-#   uncial --export FORMAT FILE...  writes each file as pdf or html, next to it or to --output, without a window
+#   uncial --export FORMAT FILE...  writes each file as pdf or html, next to it or to --output, without a window;
+#                                   pictures from outside a file's folder go along only with --outside-images
 #
 # This script lives in Uncial.app/Contents/Resources and opens the app it lives in, also when it runs
 # through a symbolic link (Homebrew's, or the one Settings > General > Command Line makes).
@@ -26,7 +27,7 @@ markdown_extensions="md markdown mdown mkd mkdn mkdown mdwn mdtxt mdtext mdx qmd
 
 usage() {
     echo "usage: uncial [-w] [--mode read|live|split|raw] [--line N] [FILE ... | -]"
-    echo "       uncial --export pdf|html [-o OUTPUT] FILE ..."
+    echo "       uncial --export pdf|html [-o OUTPUT] [--outside-images] FILE ..."
     echo "Opens each FILE in Uncial, creating a missing Markdown file; with no FILE, opens Uncial."
     echo "  -                 open what standard input holds, as a temporary note"
     echo "  -w, --wait        return when the files' windows are closed (for EDITOR and git)"
@@ -34,6 +35,7 @@ usage() {
     echo "  --line N          open at line N"
     echo "  --export FORMAT   write each FILE as pdf or html next to it, without opening a window"
     echo "  -o, --output OUT  the file --export writes, for a single FILE"
+    echo "  --outside-images  with --export: embed pictures from outside a FILE's folder too (left out and named otherwise)"
 }
 
 bad_usage() {
@@ -57,6 +59,7 @@ mode=
 line=
 export_format=
 output=
+outside_images=0
 
 set_option() {
     case $1 in
@@ -100,6 +103,7 @@ while [ "$remaining" -gt 0 ]; do
             --) options=0; continue ;;
             -h | --help) usage; exit 0 ;;
             -w | --wait) wait_for_close=1; continue ;;
+            --outside-images) outside_images=1; continue ;;
             --mode | --line | --export | -o | --output)
                 [ "$remaining" -gt 0 ] || bad_usage "$argument needs a value"
                 set_option "$argument" "$1"
@@ -141,6 +145,7 @@ if [ -n "$export_format" ]; then
     fi
 else
     [ -z "$output" ] || bad_usage "--output goes with --export"
+    [ "$outside_images" = 0 ] || bad_usage "--outside-images goes with --export"
     if [ "$files" -eq 0 ] && { [ "$wait_for_close" = 1 ] || [ -n "$mode" ] || [ -n "$line" ]; }; then
         bad_usage "--wait, --mode and --line need a file"
     fi
@@ -228,10 +233,15 @@ if [ -n "$export_format" ]; then
             /*) ;;
             *) output=$(pwd -P)/$output ;;
         esac
-        "$executable" --export "$export_format" --output "$output" -- "$@" || status=1
+        set -- --output "$output" -- "$@"
     else
-        "$executable" --export "$export_format" -- "$@" || status=1
+        set -- -- "$@"
     fi
+    # Pictures from outside a file's folder are embedded only when asked for; the app names the ones it left out.
+    if [ "$outside_images" = 1 ]; then
+        set -- --outside-images "$@"
+    fi
+    "$executable" --export "$export_format" "$@" || status=1
     exit "$status"
 fi
 

@@ -66,6 +66,36 @@ import WebKit
         #expect(listener.connections > 0)
     }
 
+    /// The print view reads no file from the disk on a page's word: a picture comes onto the paper only
+    /// as the data the app embedded (`ImageInliner`, which holds an export to the document's own
+    /// pictures). A `file:` URL or a path, quoted or not, loads nothing.
+    @Test func thePrintViewReadsNoFileThePageNames() async throws {
+        let rep = bitmap(width: 64, height: 64, background: .magenta) { _ in }
+        let png = try #require(rep.representation(using: .png, properties: [:]))
+        let secret = try directory.file("pictures/secret.png", png)
+        func magentaPixels(_ body: String, as name: String) async throws -> Int {
+            let url = folder.appendingPathComponent(name)
+            try await PDFExporter(loadBudget: .seconds(2)).write(html: HTMLDocument.wrap(body: body, title: "t"), title: "t", remoteContent: false, to: url)
+            let page = try #require(PDFDocument(url: url)?.page(at: 0))
+            let image = try #require(page.thumbnail(of: NSSize(width: 306, height: 396), for: .mediaBox).tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
+            var count = 0
+            for y in stride(from: 0, to: image.pixelsHigh, by: 2) {
+                for x in stride(from: 0, to: image.pixelsWide, by: 2) {
+                    guard let color = image.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                    if color.redComponent > 0.8, color.blueComponent > 0.8, color.greenComponent < 0.3 { count += 1 }
+                }
+            }
+            return count
+        }
+        let size = "width=\"200\" height=\"200\""
+        let named = "<p>Words</p><img src=\"\(secret.absoluteString)\" \(size)><img src=\(secret.absoluteString) \(size)><img src=\"\(secret.path)\" \(size)>"
+            + "<div style=\"width: 200px; height: 200px; background-image: url('\(secret.absoluteString)')\"></div>"
+        #expect(try await magentaPixels(named, as: "named.pdf") == 0)
+        // The same picture as embedded data is on the paper: the count above is not zero for want of looking.
+        let embedded = "<p>Words</p><img src=\"data:image/png;base64,\(png.base64EncodedString())\" \(size)>"
+        #expect(try await magentaPixels(embedded, as: "embedded.pdf") > 500)
+    }
+
     /// A picture that never arrives holds the print for the load budget only.
     @Test func aStalledPictureHoldsThePrintOnlyForTheBudget() async throws {
         let server = try LoopbackHTTPServer(routes: ["/slow.png": .stall(contentType: "image/png", bytes: Data())])

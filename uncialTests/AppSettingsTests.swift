@@ -28,7 +28,8 @@ import UncialCore
         #expect(settings.readableLineWidth == true)
         #expect(settings.autosave == false)
         #expect(settings.externalChangePolicy == .ask)
-        #expect(settings.loadRemoteContent == true)
+        #expect(settings.loadRemoteContent == false)
+        #expect(settings.trustedFolders == TrustedFolders())
         #expect(settings.attachmentsDirectory == "attachments")
         #expect(settings.searchesParentsForAttachments == true)
         #expect(settings.attachmentSearchBoundary == .home)
@@ -57,7 +58,8 @@ import UncialCore
         settings.readableLineWidth = false
         settings.autosave = true
         settings.externalChangePolicy = .reload
-        settings.loadRemoteContent = false
+        settings.loadRemoteContent = true
+        settings.trustedFolders = TrustedFolders(paths: ["/Users/me/Notes", "/Volumes/Work"])
         settings.attachmentsDirectory = "assets"
         settings.searchesParentsForAttachments = false
         settings.attachmentSearchBoundary = .root
@@ -81,7 +83,8 @@ import UncialCore
         #expect(reloaded.readableLineWidth == false)
         #expect(reloaded.autosave == true)
         #expect(reloaded.externalChangePolicy == .reload)
-        #expect(reloaded.loadRemoteContent == false)
+        #expect(reloaded.loadRemoteContent == true)
+        #expect(reloaded.trustedFolders.paths == ["/Users/me/Notes", "/Volumes/Work"])
         #expect(reloaded.attachmentSearch == AttachmentSearch(directoryName: "assets", searchesParents: false, boundary: .root))
         #expect(reloaded.attachmentDestination == .nearestAttachmentsFolder)
         #expect(reloaded.exportFormat == .html)
@@ -89,6 +92,24 @@ import UncialCore
         #expect(reloaded.splitRatio == 0.35)
         #expect(reloaded.textSize == 20)
         #expect(reloaded.hasCompletedFirstRun == true)
+    }
+
+    /// Nothing loads from the web for a document until its reader says so: a fresh install, and an
+    /// install that never touched the switch (it was on by default until 2026-12-11), have it off; a
+    /// choice that was made stays. A trusted folder lets its own documents load, and no others.
+    @Test func remoteContentIsOffUntilTheReaderTurnsItOn() throws {
+        let fresh = loaded(from: suites.make())
+        let directory = TemporaryDirectory()
+        let inside = try directory.file("notes/a.md")
+        let outside = try directory.file("downloads/b.md")
+        #expect(!fresh.loadRemoteContent && !fresh.loadsRemoteContent(for: inside))
+        fresh.trustedFolders = fresh.trustedFolders.adding([directory.url("notes", isDirectory: true)])
+        #expect(fresh.loadsRemoteContent(for: inside) && !fresh.loadsRemoteContent(for: outside) && !fresh.loadsRemoteContent(for: nil))
+        let chosen = suites.make()
+        chosen.set(true, forKey: AppSettings.Key.loadRemoteContent)
+        #expect(loaded(from: chosen).loadRemoteContent && loaded(from: chosen).loadsRemoteContent(for: outside))
+        chosen.set(false, forKey: AppSettings.Key.loadRemoteContent)
+        #expect(!loaded(from: chosen).loadRemoteContent)
     }
 
     /// A stored value this version cannot use (another version's, a hand edit) falls back to the default,

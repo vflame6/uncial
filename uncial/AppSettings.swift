@@ -20,6 +20,7 @@ final class AppSettings {
         static let autosave = "autosave"
         static let externalChangePolicy = "externalChangePolicy"
         static let loadRemoteContent = "loadRemoteContent"
+        static let trustedFolders = "trustedFolders"
         static let attachmentsDirectory = "attachmentsDirectory"
         static let searchesParentsForAttachments = "searchesParentsForAttachments"
         static let attachmentSearchBoundary = "attachmentSearchBoundary"
@@ -94,14 +95,32 @@ final class AppSettings {
         didSet { defaults.set(externalChangePolicy.rawValue, forKey: Key.externalChangePolicy) }
     }
 
-    /// Let documents load images and other files from the web (the default). Off, nothing is fetched
-    /// on a document's behalf, in the window, in Live Preview or in Quick Look; links still open on a
-    /// click. Shared with the Quick Look extension.
+    /// Let every document load images and other files from the web. Off (the default since 2026-12-11:
+    /// a file from anywhere must be safe to open, and a remote image tells its server who opened it),
+    /// nothing is fetched on a document's behalf, in the window, in Live Preview or in Quick Look,
+    /// unless the reader says so for that window or the file lies in a trusted folder
+    /// (`RemoteContentPolicy`); links still open on a click. Shared with the Quick Look extension.
     var loadRemoteContent: Bool {
         didSet {
             defaults.set(loadRemoteContent, forKey: Key.loadRemoteContent)
             publishShared()
         }
+    }
+
+    /// The folders whose documents load from the web without asking, whatever `loadRemoteContent`
+    /// says (Settings ▸ General ▸ Privacy). Shared with the Quick Look extension, which has no button
+    /// to offer.
+    var trustedFolders: TrustedFolders {
+        didSet {
+            defaults.set(trustedFolders.paths, forKey: Key.trustedFolders)
+            publishShared()
+        }
+    }
+
+    /// Whether the document at `file` loads from the web by the settings alone; a window adds its
+    /// reader's own word (`DocumentViewModel.loadsRemoteContentForThisDocument`).
+    func loadsRemoteContent(for file: URL?) -> Bool {
+        RemoteContentPolicy.allows(file: file, setting: loadRemoteContent, trusted: trustedFolders)
     }
 
     /// The folder a relative image or linked file is looked for in when it is not where the document
@@ -205,7 +224,10 @@ final class AppSettings {
         readableLineWidth = defaults.object(forKey: Key.readableLineWidth) == nil ? true : defaults.bool(forKey: Key.readableLineWidth)
         autosave = defaults.bool(forKey: Key.autosave)
         externalChangePolicy = ExternalChangePolicy(rawValue: defaults.string(forKey: Key.externalChangePolicy) ?? "") ?? .ask
-        loadRemoteContent = defaults.object(forKey: Key.loadRemoteContent) == nil ? true : defaults.bool(forKey: Key.loadRemoteContent)
+        // Off unless the reader turned it on. From 2026-09-26 to 2026-12-11 it was on by default, so
+        // whoever never touched the switch moves to off with the version that changed it.
+        loadRemoteContent = defaults.bool(forKey: Key.loadRemoteContent)
+        trustedFolders = TrustedFolders(paths: defaults.stringArray(forKey: Key.trustedFolders) ?? [])
         attachmentsDirectory = defaults.string(forKey: Key.attachmentsDirectory) ?? AttachmentSearch.defaultDirectoryName
         searchesParentsForAttachments = defaults.object(forKey: Key.searchesParentsForAttachments) == nil ? true : defaults.bool(forKey: Key.searchesParentsForAttachments)
         attachmentSearchBoundary = AttachmentSearch.Boundary(rawValue: defaults.string(forKey: Key.attachmentSearchBoundary) ?? "") ?? .home
@@ -223,11 +245,13 @@ final class AppSettings {
         defaults.set(true, forKey: Key.hasCompletedFirstRun)
     }
 
-    /// Hands the theme, the remote-content choice, the appearance and the custom stylesheet to the Quick
-    /// Look extension through the App Group container. Best effort; only the real app instance does it (tests pass `applyAppearance: false`).
+    /// Hands the theme, the remote-content choice, the trusted folders, the appearance and the custom
+    /// stylesheet to the Quick Look extension through the App Group container. Best effort; only the real
+    /// app instance does it (tests pass `applyAppearance: false`).
     func publishShared() {
         guard appliesAppearance, let directory = SharedSettings.containerURL() else { return }
-        try? SharedSettings.write(theme: theme, remoteContent: loadRemoteContent, appearance: appearance.pageAppearance, customCSS: customCSS, to: directory)
+        try? SharedSettings.write(theme: theme, remoteContent: loadRemoteContent, appearance: appearance.pageAppearance, customCSS: customCSS,
+                                  trustedFolders: trustedFolders, to: directory)
     }
 
     /// Re-themes every window. WKWebView follows its effective appearance, so rendered

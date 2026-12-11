@@ -241,6 +241,7 @@ import UncialCore
         ["--export", "doc", "a.md"], ["--export", "pdf"], ["--export"], ["--output", "a.pdf", "a.md"],
         ["--export", "pdf", "--wait", "a.md"], ["--export", "html", "--line", "3", "a.md"],
         ["--export", "pdf", "-o", "out.pdf", "a.md", "b.md"], ["--export", "pdf", "-"], ["--export", "pdf", "-o", "", "a.md"],
+        ["--outside-images", "a.md"],
     ])
     func refusesArgumentsThatMakeNoSense(_ arguments: [String]) throws {
         let run = try run(arguments, input: "piped")
@@ -271,6 +272,11 @@ import UncialCore
         let executed = try #require(piped.executed)
         #expect(Array(executed.prefix(5)) == ["--export", "html", "--output", "/tmp/piped.html", "--"])
         #expect(try String(contentsOf: URL(fileURLWithPath: executed[5]), encoding: .utf8) == "# Piped\n")
+
+        // Pictures from outside a file's folder go along only when the command says so.
+        let outside = try run(["--outside-images", "--export", "pdf", "a.md"])
+        #expect(outside.status == 0)
+        #expect(outside.executed == ["--export", "pdf", "--outside-images", "--", first])
 
         let failed = try run(["--export", "pdf", "a.md"], environment: ["UNCIAL_TEST_EXECUTABLE_STATUS": "1"])
         #expect(failed.status == 1, "the app's failure is the command's")

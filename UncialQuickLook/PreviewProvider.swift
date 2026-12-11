@@ -14,13 +14,14 @@ final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
         let fileURL = request.fileURL
         let container = SharedSettings.containerURL()
         let theme = container.flatMap(SharedSettings.readTheme(from:)) ?? .default
-        // Loading from the web is the app's default too, for a container the app has not written yet.
-        let remoteContent = container.flatMap(SharedSettings.readRemoteContent(from:)) ?? true
+        // Nothing loads from the web for a preview unless the app's setting lets every document, or the
+        // file lies in one of its trusted folders; a container the app has not written yet says neither.
+        let remoteContent = SharedSettings.loadsRemoteContent(for: fileURL, from: container)
         // The app's Light or Dark setting, which Quick Look's window knows nothing of; System follows the window.
         let appearance = container.flatMap(SharedSettings.readAppearance(from:)) ?? .system
         // The stylesheet the user added in Settings, after the theme's.
         let customCSS = container.flatMap(SharedSettings.readCustomCSS(from:)) ?? ""
-        Self.logger.info("Rendering preview for \(fileURL.lastPathComponent, privacy: .public) with theme \(theme.rawValue, privacy: .public), appearance \(appearance.rawValue, privacy: .public)")
+        Self.logger.info("Rendering preview for \(fileURL.lastPathComponent, privacy: .public) with theme \(theme.rawValue, privacy: .public), appearance \(appearance.rawValue, privacy: .public), remote content \(remoteContent ? "allowed" : "blocked", privacy: .public)")
         let data = try Data(contentsOf: fileURL)
         let markdown = MarkdownText.decode(data)
         let sources = MermaidRenderer.unsupportedFences(in: markdown)

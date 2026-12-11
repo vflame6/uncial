@@ -97,6 +97,104 @@ import UncialCore
         #expect(document.documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String == "note")
     }
 
+    /// A picture of one color, `side` pixels square, as PNG data.
+    private func picture(_ color: NSColor, side: Int = 64) throws -> Data {
+        let rep = bitmap(width: side, height: side, background: color) { _ in }
+        return try #require(rep.representation(using: .png, properties: [:]))
+    }
+
+    /// How many of the pixels sampled from the PDF's first page are magenta.
+    private func magentaPixels(in url: URL) throws -> Int {
+        let page = try #require(PDFDocument(url: url)?.page(at: 0))
+        let image = page.thumbnail(of: NSSize(width: 306, height: 396), for: .mediaBox)
+        let rep = try #require(image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
+        var count = 0
+        for y in stride(from: 0, to: rep.pixelsHigh, by: 2) {
+            for x in stride(from: 0, to: rep.pixelsWide, by: 2) {
+                guard let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if color.redComponent > 0.8, color.blueComponent > 0.8, color.greenComponent < 0.3 { count += 1 }
+            }
+        }
+        return count
+    }
+
+    /// A note in `notes` that shows a picture of its own and, by an absolute path, one from another
+    /// folder: the page a document from somewhere else would be, naming a picture of the reader's.
+    private func noteWithAnOutsidePicture() throws -> (snapshot: ExportSnapshot, secret: URL) {
+        try directory.file("notes/dot.gif", Data(base64Encoded: "R0lGODlhAQABAAAAACw=")!)
+        let secret = try directory.file("pictures/secret.png", try picture(.magenta))
+        let text = "# Note\n\n![own](dot.gif)\n\n<img src=\"\(secret.path)\" width=\"200\" height=\"200\">\n"
+        return (ExportSnapshot(text: text, fileURL: directory.url("notes/note.md"), theme: .macOS, remoteContent: false, attachments: AttachmentSearch()), secret)
+    }
+
+    /// An absolute path to a picture outside the document's folder is not embedded without the
+    /// reader's word: the HTML file carries the document's own picture and not that one, which is
+    /// named for the panel to ask about; with the word given it is there.
+    @Test func anHTMLExportCarriesAnOutsidePictureOnlyWithTheReadersWord() async throws {
+        var (snapshot, secret) = try noteWithAnOutsidePicture()
+        #expect(await DocumentExporter.outsideImages(of: snapshot).map(\.lastPathComponent) == ["secret.png"])
+        let page = folder.appendingPathComponent("note.html")
+        let omitted = try await DocumentExporter.write(snapshot, as: .html, to: page)
+        #expect(omitted.map(\.lastPathComponent) == ["secret.png"])
+        let held = try String(contentsOf: page, encoding: .utf8)
+        #expect(held.contains("src=\"data:image/gif;base64,") && !held.contains("data:image/png;base64,"))
+        #expect(held.contains("data-outside-src=\"\(secret.path)\"") && !held.contains(" src=\"\(secret.path)\""))
+        snapshot.embedsOutsideImages = true
+        #expect(try await DocumentExporter.write(snapshot, as: .html, to: page).isEmpty)
+        let carried = try String(contentsOf: page, encoding: .utf8)
+        #expect(carried.contains("src=\"data:image/png;base64,") && !carried.contains("data-outside-src"))
+        // A document whose pictures are its own is not asked about.
+        #expect(await DocumentExporter.outsideImages(of: self.snapshot("![dot](dot.gif)")).isEmpty)
+    }
+
+    /// The PDF is printed from the same page: the outside picture is on its paper only with the
+    /// reader's word.
+    @Test func aPDFExportCarriesAnOutsidePictureOnlyWithTheReadersWord() async throws {
+        var (snapshot, _) = try noteWithAnOutsidePicture()
+        let held = folder.appendingPathComponent("held.pdf")
+        #expect(try await DocumentExporter.write(snapshot, as: .pdf, to: held).count == 1)
+        #expect(try magentaPixels(in: held) == 0)
+        snapshot.embedsOutsideImages = true
+        let carried = folder.appendingPathComponent("carried.pdf")
+        #expect(try await DocumentExporter.write(snapshot, as: .pdf, to: carried).isEmpty)
+        #expect(try magentaPixels(in: carried) > 500)
+    }
+
+    /// What the reader answers when asked about outside pictures.
+    @MainActor private final class Reader {
+        var answer = OutsideImages.Answer.leaveOut
+    }
+
+    /// Print saves a PDF as well as it prints, so it asks first: the answer decides whether the
+    /// outside pictures are on the pages, and Cancel prints nothing. A document with none is not asked.
+    @Test func printAsksAboutOutsidePictures() async throws {
+        let (snapshot, _) = try noteWithAnOutsidePicture()
+        let exporter = DocumentExporter()
+        var printed: [ExportSnapshot] = []
+        var asked: [[String]] = []
+        let reader = Reader()
+        exporter.printDocument = { snapshot, _ in printed.append(snapshot) }
+        exporter.askAboutOutsideImages = { images, name, _ in
+            asked.append(images.map(\.lastPathComponent) + [name])
+            return reader.answer
+        }
+        func print(_ snapshot: ExportSnapshot) async {
+            exporter.print(snapshot, window: nil)
+            await eventually(within: 10) { !exporter.isRunning }
+        }
+        await print(snapshot)
+        #expect(asked == [["secret.png", "note.md"]])
+        #expect(printed.count == 1 && printed.last?.embedsOutsideImages == false)
+        reader.answer = .include
+        await print(snapshot)
+        #expect(printed.count == 2 && printed.last?.embedsOutsideImages == true)
+        reader.answer = .cancel
+        await print(snapshot)
+        #expect(printed.count == 2 && asked.count == 3 && !exporter.isRunning)
+        await print(self.snapshot("# Own\n\n![dot](dot.gif)"))
+        #expect(printed.count == 3 && asked.count == 3)
+    }
+
     /// A failed write reaches the user, and the menu item comes back.
     @Test func reportsAFailure() async {
         let exporter = DocumentExporter()

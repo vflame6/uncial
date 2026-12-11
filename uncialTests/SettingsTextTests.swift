@@ -37,6 +37,28 @@ import UncialCore
         #expect(reload.hasSuffix("If another program changes the file while you have unsaved edits, the file's new contents replace them."))
     }
 
+    /// The Privacy footer says what the switch does as it stands, and the trusted folders row how many
+    /// there are, each by a path with `~` for the home folder.
+    @Test func privacyTextsDescribeTheChoice() {
+        let off = GeneralSettingsView.privacyFooter(loadsRemoteContent: false)
+        #expect(off.hasPrefix("A document's references to the web (images, media, style sheets) stay unloaded in the window, in Live Preview and in Quick Look"))
+        #expect(off.contains("offers to load it for that document") && off.contains("documents in a trusted folder load it without asking"))
+        let on = GeneralSettingsView.privacyFooter(loadsRemoteContent: true)
+        #expect(on.hasPrefix("Every document loads the images, media and style sheets it names on the web"))
+        #expect(GeneralSettingsView.trustedFoldersStatus(0) == "None")
+        #expect(GeneralSettingsView.trustedFoldersStatus(1) == "1 folder")
+        #expect(GeneralSettingsView.trustedFoldersStatus(3) == "3 folders")
+        #expect(GeneralSettingsView.displayPath("/Users/me/Notes", home: "/Users/me") == "~/Notes")
+        #expect(GeneralSettingsView.displayPath("/Users/me", home: "/Users/me") == "~")
+        #expect(GeneralSettingsView.displayPath("/Users/meadow/Notes", home: "/Users/me") == "/Users/meadow/Notes")
+    }
+
+    /// The window's bar says how much was held back.
+    @Test func remoteContentBarCountsWhatWasHeldBack() {
+        #expect(RemoteContentBar.detail(1) == "1 reference to the web was not loaded.")
+        #expect(RemoteContentBar.detail(12) == "12 references to the web were not loaded.")
+    }
+
     /// The Custom CSS row says whether there is a stylesheet and how long it is; blank lines are none.
     @Test func customCSSStatusCountsTheLinesWithRules() {
         #expect(GeneralSettingsView.customCSSStatus("") == "None")

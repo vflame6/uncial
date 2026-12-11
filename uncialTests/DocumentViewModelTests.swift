@@ -307,6 +307,24 @@ import UncialCore
         #expect(model.body.contains("<img src=\"https://x.test/a.png\""))
     }
 
+    /// The page says how much it held back, which is what the window's bar goes by, and the reader's
+    /// word for this document brings it in: the page is rendered again with its references as written.
+    @Test func countsWhatWasBlockedUntilTheReaderLoadsIt() async throws {
+        let markdown = "![a](https://x.test/a.png) ![b](https://x.test/b.png) [link](https://x.test)"
+        let file = try temporaryFile(markdown)
+        let model = DocumentViewModel(fileURL: file, initialText: markdown, renderDelay: .milliseconds(20))
+        try await eventually { model.blockedRemoteReferences == 2 }
+        #expect(model.blockedRemoteReferences == 2 && !model.loadsRemoteContentForThisDocument && !model.remoteContent)
+        model.loadRemoteContentForThisDocument()
+        #expect(model.loadsRemoteContentForThisDocument && model.remoteContent)
+        try await eventually { model.blockedRemoteReferences == 0 }
+        #expect(model.blockedRemoteReferences == 0 && model.body.contains("<img src=\"https://x.test/a.png\""))
+        // A document that names nothing on the web has nothing to say.
+        let plain = DocumentViewModel(fileURL: try temporaryFile("# Plain"), initialText: "# Plain", renderDelay: .milliseconds(20))
+        try await eventually { !plain.body.isEmpty }
+        #expect(plain.blockedRemoteReferences == 0)
+    }
+
     @Test func reloadAdoptsDiskAndDropsPendingEdits() async throws {
         let file = try temporaryFile("one")
         let model = DocumentViewModel(fileURL: file, initialText: "one", saveDelay: .seconds(5))

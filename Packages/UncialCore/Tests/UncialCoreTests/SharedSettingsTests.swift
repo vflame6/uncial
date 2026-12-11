@@ -8,7 +8,10 @@ import Testing
     /// What the app publishes is what the Quick Look extensions read: the theme, the remote-content
     /// choice, the System / Light / Dark appearance and the user's stylesheet, each time they are written.
     @Test func roundTripsEverySetting() throws {
-        try SharedSettings.write(theme: .solarized, remoteContent: false, appearance: .dark, customCSS: "h1 { color: red; }\n/* é \u{0C}\u{1B} */", to: directory.url)
+        let trusted = TrustedFolders(paths: ["/Users/me/Notes", "/Volumes/Work/Docs é"])
+        try SharedSettings.write(theme: .solarized, remoteContent: false, appearance: .dark, customCSS: "h1 { color: red; }\n/* é \u{0C}\u{1B} */",
+                                 trustedFolders: trusted, to: directory.url)
+        #expect(SharedSettings.readTrustedFolders(from: directory.url) == trusted)
         #expect(SharedSettings.readTheme(from: directory.url) == .solarized)
         #expect(SharedSettings.readRemoteContent(from: directory.url) == false)
         #expect(SharedSettings.readAppearance(from: directory.url) == .dark)
@@ -18,6 +21,27 @@ import Testing
         #expect(SharedSettings.readRemoteContent(from: directory.url) == true)
         #expect(SharedSettings.readAppearance(from: directory.url) == .light)
         #expect(SharedSettings.readCustomCSS(from: directory.url) == "")
+        #expect(SharedSettings.readTrustedFolders(from: directory.url) == TrustedFolders())
+    }
+
+    /// What Quick Look goes by, which can show no button: nothing loads from the web for a preview
+    /// until the app has published a setting that lets it, or the file lies in a trusted folder. A
+    /// fresh install (no container, or an empty one) loads nothing.
+    @Test func previewsLoadFromTheWebOnlyWhenTheAppSaysSo() throws {
+        let notes = try directory.folder("notes")
+        let inside = try directory.file("notes/a.md")
+        let outside = try directory.file("downloads/b.md")
+        let container = directory.url("group", isDirectory: true)
+        #expect(!SharedSettings.loadsRemoteContent(for: inside, from: nil))
+        #expect(!SharedSettings.loadsRemoteContent(for: inside, from: container))
+        try SharedSettings.write(theme: .macOS, remoteContent: false, appearance: .system, customCSS: "", to: container)
+        #expect(!SharedSettings.loadsRemoteContent(for: inside, from: container))
+        try SharedSettings.write(theme: .macOS, remoteContent: false, appearance: .system, customCSS: "",
+                                 trustedFolders: TrustedFolders().adding([notes]), to: container)
+        #expect(SharedSettings.loadsRemoteContent(for: inside, from: container))
+        #expect(!SharedSettings.loadsRemoteContent(for: outside, from: container))
+        try SharedSettings.write(theme: .macOS, remoteContent: true, appearance: .system, customCSS: "", to: container)
+        #expect(SharedSettings.loadsRemoteContent(for: outside, from: container))
     }
 
     @Test func createsMissingDirectory() throws {
@@ -33,6 +57,7 @@ import Testing
         #expect(SharedSettings.readRemoteContent(from: directory.url) == nil)
         #expect(SharedSettings.readAppearance(from: directory.url) == nil)
         #expect(SharedSettings.readCustomCSS(from: directory.url) == nil)
+        #expect(SharedSettings.readTrustedFolders(from: directory.url) == nil)
         try (["theme": "neon", "appearance": "sepia"] as NSDictionary).write(to: directory.url("settings.plist"))
         #expect(SharedSettings.readTheme(from: directory.url) == nil)
         #expect(SharedSettings.readAppearance(from: directory.url) == nil)

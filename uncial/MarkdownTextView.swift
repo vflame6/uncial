@@ -31,6 +31,8 @@ struct MarkdownTextView: NSViewRepresentable {
     let onChange: (String) -> Void
     /// Called with the 1-based fractional line at the top of the visible area when the user scrolls.
     var onScroll: ((Double) -> Void)?
+    /// Called with where the rendered link under the pointer leads (Live Preview), nil when it is over none.
+    var onHoverLink: ((String?) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(onChange: onChange, onScroll: onScroll) }
 
@@ -91,6 +93,7 @@ struct MarkdownTextView: NSViewRepresentable {
         textView.string = text
         textView.fontSize = fontSize
         textView.showsLineNumbers = showsLineNumbers
+        textView.onHoverLink = onHoverLink
         context.coordinator.textView = textView
         context.coordinator.observeScrolling(of: scrollView)
         handle.textView = textView
@@ -104,6 +107,7 @@ struct MarkdownTextView: NSViewRepresentable {
         guard let textView = scrollView.documentView as? ThemedTextView else { return }
         context.coordinator.onChange = onChange
         context.coordinator.onScroll = onScroll
+        textView.onHoverLink = onHoverLink
         textView.fontSize = fontSize
         textView.showsLineNumbers = showsLineNumbers
         textView.autoPairingEnabled = autoPairing
@@ -1110,6 +1114,55 @@ final class ThemedTextView: NSTextView {
                 LinkOpener.open(url, from: baseURL, attachments: attachmentSearch, in: window)
             }
         }
+    }
+
+    /// Told where the rendered link under the pointer leads, as the status bar shows it
+    /// (`LinkTarget.display`), and nil when the pointer is over none: a link's text says nothing about
+    /// its destination, and a plain click follows it.
+    var onHoverLink: ((String?) -> Void)?
+    private var hoveredLink: String?
+    private var hoverTracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        hoverTracking = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        reportHover(linkTarget(at: convert(event.locationInWindow, from: nil)))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        reportHover(nil)
+    }
+
+    private func reportHover(_ target: String?) {
+        guard target != hoveredLink else { return }
+        hoveredLink = target
+        onHoverLink?(target)
+    }
+
+    /// Where the rendered link at `point` (view coordinates) leads, as a click there would open it: a
+    /// place in the document as `#name`, anything else resolved against the document's folder. Nil
+    /// where no rendered link is drawn; revealed lines are source and have none.
+    func linkTarget(at point: NSPoint) -> String? {
+        guard presentation == .inline, let layoutManager, let textContainer, let textStorage, textStorage.length > 0 else { return nil }
+        let origin = textContainerOrigin
+        let local = NSPoint(x: point.x - origin.x, y: point.y - origin.y)
+        let glyph = layoutManager.glyphIndex(for: local, in: textContainer)
+        guard glyph < layoutManager.numberOfGlyphs,
+              layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer).contains(local) else { return nil }
+        let index = layoutManager.characterIndexForGlyph(at: glyph)
+        guard index < textStorage.length, let link = textStorage.attribute(.link, at: index, effectiveRange: nil) else { return nil }
+        let destination = (link as? String) ?? (link as? URL)?.absoluteString ?? ""
+        if destination.hasPrefix("#") { return destination }
+        guard let url = URL(string: destination, relativeTo: baseURL)?.absoluteURL else { return destination.isEmpty ? nil : destination }
+        return LinkTarget.display(url.absoluteString)
     }
 
     /// Scrolls to what an in-page link names, when the text has it. A footnote that is not written at

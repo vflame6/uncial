@@ -37,6 +37,36 @@ import Testing
             == .export(ExportCommand(format: .pdf, jobs: [job("/notes/a.md", "/tmp/a.pdf")])))
     }
 
+    /// Nothing can ask from a shell, so pictures from outside a file's folder stay out of its export,
+    /// named on standard error with the option that includes them; the export itself is written and
+    /// counts. With `--outside-images` they are embedded and nothing is said.
+    @Test func leavesOutsidePicturesOutUnlessTheCommandAsksForThem() async throws {
+        let work = URL(fileURLWithPath: "/work", isDirectory: true)
+        #expect(ExportCommand.parse([executable, "--export", "pdf", "--outside-images", "--", "/notes/a.md"], directory: work)
+            == .export(ExportCommand(format: .pdf, jobs: [job("/notes/a.md", "/notes/a.pdf")], embedsOutsideImages: true)))
+        #expect(ExportCommand.parse([executable, "--outside-images", "/notes/a.md"], directory: work) == .none)
+
+        let secret = try directory.file("pictures/secret.gif", Data(base64Encoded: "R0lGODlhAQABAAAAACw=")!)
+        let note = try directory.file("notes/note.md", "# Note\n\n![s](\(secret.path))\n")
+        let suites = PreferenceSuites()
+        defer { suites.removeAll() }
+        let settings = AppSettings(defaults: suites.make(), applyAppearance: false)
+        let page = folder.appendingPathComponent("out.html")
+        var lines: [String] = []
+        let held = ExportCommand(format: .html, jobs: [ExportCommand.Job(input: note, output: page)])
+        #expect(await HeadlessExport.export(held, settings: settings) { lines.append($0) })
+        #expect(lines.count == 1)
+        #expect(lines.first?.hasPrefix("uncial: note.md: left out 1 picture from outside the document's folder (--outside-images includes them): /") == true)
+        #expect(lines.first?.hasSuffix("/pictures/secret.gif") == true)
+        #expect(!(try String(contentsOf: page, encoding: .utf8)).contains("data:image/gif;base64,"))
+
+        lines = []
+        let carried = ExportCommand(format: .html, jobs: [ExportCommand.Job(input: note, output: page)], embedsOutsideImages: true)
+        #expect(await HeadlessExport.export(carried, settings: settings) { lines.append($0) })
+        #expect(lines.isEmpty)
+        #expect((try String(contentsOf: page, encoding: .utf8)).contains("src=\"data:image/gif;base64,"))
+    }
+
     @Test(arguments: [
         (["--export"], "--export takes pdf or html"), (["--export", "doc", "a.md"], "--export takes pdf or html"),
         (["--export", "pdf"], "--export needs a file"), (["--export", "pdf", "-o", "x.pdf", "a.md", "b.md"], "--output takes one file"),

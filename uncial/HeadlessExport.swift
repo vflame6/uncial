@@ -1,8 +1,8 @@
 import AppKit
 import UncialCore
 
-/// `Uncial --export pdf|html [--output OUT] [--] FILE…`: what the `uncial` command runs the app's
-/// executable with, to export files without opening a window.
+/// `Uncial --export pdf|html [--output OUT] [--outside-images] [--] FILE…`: what the `uncial` command
+/// runs the app's executable with, to export files without opening a window.
 struct ExportCommand: Equatable {
     /// One file to render and where its export goes.
     struct Job: Equatable {
@@ -12,6 +12,9 @@ struct ExportCommand: Equatable {
 
     let format: ExportFormat
     let jobs: [Job]
+    /// `--outside-images`: pictures from outside a document's folder and its attachments folders go into
+    /// its export too. Without it they are left out and named on standard error, since nothing can ask.
+    var embedsOutsideImages = false
 
     enum Parsed: Equatable {
         /// No `--export` among the arguments: the app starts as usual.
@@ -33,6 +36,7 @@ struct ExportCommand: Equatable {
         var output: String?
         var files: [String] = []
         var takesOptions = true
+        var outsideImages = false
         var index = 0
         /// The value of the option at `index`: what follows its `=`, or the next argument.
         func value(of option: String) -> String? {
@@ -53,6 +57,8 @@ struct ExportCommand: Equatable {
             } else if argument == "-o" || argument == "--output" || argument.hasPrefix("--output=") {
                 guard let path = value(of: "--output"), !path.isEmpty else { return .invalid("--output takes a file name") }
                 output = path
+            } else if argument == "--outside-images" {
+                outsideImages = true
             } else {
                 return .invalid("unknown option \(argument)")
             }
@@ -68,7 +74,7 @@ struct ExportCommand: Equatable {
             let input = url(file)
             return Job(input: input, output: output.map(url) ?? input.deletingLastPathComponent().appendingPathComponent(format.fileName(for: input.lastPathComponent)))
         }
-        return .export(ExportCommand(format: format, jobs: jobs))
+        return .export(ExportCommand(format: format, jobs: jobs, embedsOutsideImages: outsideImages))
     }
 }
 
@@ -88,8 +94,10 @@ enum HeadlessExport {
     }
 
     /// Writes every job as File ▸ Export… would write the file's saved text: in the app's theme, with
-    /// its remote-content and attachment settings. A failure is reported as one line and the rest still
-    /// export; false when any failed.
+    /// its remote-content (the setting, or a trusted folder) and attachment settings. A failure is
+    /// reported as one line and the rest still export; false when any failed. Pictures from outside a
+    /// document's own folders stay out of its export unless the command says `--outside-images`; the
+    /// ones left out are named in a line of their own, and the export still counts as written.
     static func export(_ command: ExportCommand, settings: AppSettings? = nil,
                        report: (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }) async -> Bool {
         let settings = settings ?? .shared
@@ -97,14 +105,25 @@ enum HeadlessExport {
         for job in command.jobs {
             do {
                 let text = MarkdownText.read(try Data(contentsOf: job.input)).text
-                let snapshot = ExportSnapshot(text: text, fileURL: job.input, theme: settings.theme, remoteContent: settings.loadRemoteContent,
-                                              attachments: settings.attachmentSearch, customCSS: settings.customCSS)
-                try await DocumentExporter.write(snapshot, as: command.format, to: job.output)
+                let snapshot = ExportSnapshot(text: text, fileURL: job.input, theme: settings.theme, remoteContent: settings.loadsRemoteContent(for: job.input),
+                                              attachments: settings.attachmentSearch, customCSS: settings.customCSS,
+                                              embedsOutsideImages: command.embedsOutsideImages)
+                let omitted = try await DocumentExporter.write(snapshot, as: command.format, to: job.output)
+                if !omitted.isEmpty {
+                    report(Self.omission(of: omitted, from: job.input))
+                }
             } catch {
                 report("uncial: \(job.input.lastPathComponent): \(error.localizedDescription)")
                 succeeded = false
             }
         }
         return succeeded
+    }
+
+    /// The line that says which pictures an export left out, and how to have them.
+    static func omission(of images: [URL], from input: URL) -> String {
+        let pictures = images.count == 1 ? "1 picture" : "\(images.count) pictures"
+        return "uncial: \(input.lastPathComponent): left out \(pictures) from outside the document's folder (--outside-images includes them): "
+            + images.map(\.path).joined(separator: ", ")
     }
 }

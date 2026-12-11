@@ -3,8 +3,8 @@
 #   brew install --cask uncial
 # `make release` rewrites the version and the checksum for every release.
 cask "uncial" do
-  version "1.2.2"
-  sha256 "cdb49a0741fb88734ace37e0c5b14573ca8218adedec7efb20c9f9d2aa25b684"
+  version "1.3.0"
+  sha256 "691718a8276ddeeedb730e41e2c396a3fa398ac45064db1bbf1584a9a252133d"
 
   url "https://github.com/vflame6/uncial/releases/download/v#{version}/Uncial-#{version}.zip"
   name "Uncial"

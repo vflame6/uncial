@@ -26,8 +26,6 @@ Created by Maksim Radaev/[@vflame6](https://github.com/vflame6)
 
 ![Uncial Demo](static/uncial_demo.png)
 
----
-
 ## Features
 
 - **GitHub-flavored Markdown** - tables, task lists, footnotes, raw HTML, LaTeX math, Mermaid diagrams and emoji shortcodes
@@ -93,7 +91,7 @@ Learn more about editing, formatting, saving, export and the command line here: 
 
 ## Security
 
-Opening or previewing a file runs no code from it, loads nothing from the web until you say so, and opens nothing you did not click. Uncial is written by a penetration tester, with the defaults a tester sets before opening a file from someone else. [SECURITY.md](SECURITY.md) has the promises, their limits and how to report a vulnerability.
+Opening or previewing a file runs no code from it, loads nothing from the web until you say so, and opens nothing you did not click. [SECURITY.md](SECURITY.md) has the promises, their limits and how to report a vulnerability.
 
 Learn more about remote content, trusted folders and exports here: https://github.com/vflame6/uncial/wiki/Security
 

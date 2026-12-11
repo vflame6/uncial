@@ -3,14 +3,24 @@ import Testing
 import UncialCore
 @testable import Uncial
 
+/// The look Live Preview gives the lines the caret is not on: the rendered page's, from the theme's
+/// own measures (here GitHub's: a 16 px body at 1.5, headings in em, a quarter-em quote border).
 @MainActor
 @Suite struct InlineStyleTests {
     private let style = EditorStyle(theme: .github, isDark: false)
 
-    private func storage(_ text: String) -> NSTextStorage {
+    /// `text` styled, and what the styling hides beyond the tokens' markers.
+    private func styled(_ text: String, revealed: NSRange = NSRange(location: 0, length: 0), textWidth: CGFloat = 600,
+                        images: (String) -> NSImage? = { _ in nil }, loadedImages: (String) -> NSImage? = { _ in nil },
+                        tables: (String, CGFloat) -> NSImage? = { _, _ in nil }) -> (storage: NSTextStorage, resolved: InlineStyle.Resolved) {
         let storage = NSTextStorage(string: text, attributes: style.baseAttributes)
-        InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text), to: storage)
-        return storage
+        let resolved = InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text), to: storage, images: images, loadedImages: loadedImages,
+                                                       tables: tables, revealed: revealed, textWidth: textWidth)
+        return (storage, resolved)
+    }
+
+    private func storage(_ text: String) -> NSTextStorage {
+        styled(text).storage
     }
 
     private func font(_ storage: NSTextStorage, _ index: Int) -> NSFont {
@@ -25,31 +35,24 @@ import UncialCore
         storage.attribute(.paragraphStyle, at: index, effectiveRange: nil) as? NSParagraphStyle
     }
 
-    private func decoration(_ storage: NSTextStorage, _ index: Int) -> String? {
-        storage.attribute(.blockDecoration, at: index, effectiveRange: nil) as? String
+    private func decoration(_ storage: NSTextStorage, _ index: Int) -> BlockDecoration? {
+        storage.attribute(.blockDecoration, at: index, effectiveRange: nil) as? BlockDecoration
     }
 
-    private func width(_ text: String, _ font: NSFont) -> CGFloat {
-        InlineStyle.width(of: text, in: font)
+    private func line(_ storage: NSTextStorage, _ index: Int) -> PageLine? {
+        storage.attribute(.pageLine, at: index, effectiveRange: nil) as? PageLine
     }
 
-    /// `storage` laid out by an `InlineLayoutManager`, set up by `configure`, in a container `width`
-    /// points wide. The layout manager does not keep its storage: the caller does.
-    private func layOut(_ storage: NSTextStorage, width: CGFloat, configure: (InlineLayoutManager) -> Void = { _ in }) -> (InlineLayoutManager, NSTextContainer) {
-        let layoutManager = InlineLayoutManager()
-        configure(layoutManager)
-        storage.addLayoutManager(layoutManager)
-        let container = NSTextContainer(size: NSSize(width: width, height: 1000))
-        layoutManager.addTextContainer(container)
-        layoutManager.ensureLayout(for: container)
-        return (layoutManager, container)
+    private func gap(_ storage: NSTextStorage, _ index: Int) -> BlockGap? {
+        storage.attribute(.blockGap, at: index, effectiveRange: nil) as? BlockGap
     }
 
-    /// What the layout manager paints behind the glyphs, the container at the bitmap's top left.
-    private func background(of layoutManager: InlineLayoutManager, in container: NSTextContainer, width: Int, height: Int) -> NSBitmapImageRep {
-        bitmap(width: width, height: height) { _ in
-            layoutManager.drawBackground(forGlyphRange: layoutManager.glyphRange(for: container), at: .zero)
-        }
+    private func number(_ storage: NSTextStorage, _ key: NSAttributedString.Key, _ index: Int) -> CGFloat? {
+        (storage.attribute(key, at: index, effectiveRange: nil) as? NSNumber).map { CGFloat($0.doubleValue) }
+    }
+
+    private func isHidden(_ resolved: InlineStyle.Resolved, _ index: Int) -> Bool {
+        resolved.hidden.contains { NSLocationInRange(index, $0) }
     }
 
     @Test func listsFencedBlocks() {
@@ -64,10 +67,202 @@ import UncialCore
         #expect(blocks.map(\.isMath) == [true, true, false] && blocks.map(\.isDiagram) == [false, false, true])
     }
 
+    /// A line gets the line box CSS gives it: the block's line height with the font's ascent and
+    /// descent centered in it. A blank line has none, and a fence line is its block's padding.
+    @Test func linesTakeThePagesLineBoxes() {
+        // "# Title\n" 0–7, "\n" 8, "plain\n" 9–14, "\n" 15, "```\n" 16–19, "x\n" 20–21, "```" 22–24.
+        let text = storage("# Title\n\nplain\n\n```\nx\n```\n")
+        let heading = style.heading(level: 1)
+        #expect(line(text, 2) == style.pageLine(for: heading, lineHeight: 1.25) && line(text, 2)?.height == 40)
+        #expect(line(text, 9)?.height == 24)
+        let ascent = CTFontGetAscent(style.body)
+        #expect(abs((line(text, 9)?.baseline ?? 0) - ((24 - ascent - CTFontGetDescent(style.body)) / 2 + ascent)) < 0.001)
+        #expect(line(text, 8) == .collapsed && line(text, 15) == .collapsed)
+        #expect(line(text, 16)?.height == 16 && line(text, 22)?.height == 16)
+        #expect(abs((line(text, 20)?.height ?? 0) - 13.6 * 1.45) < 0.001)
+    }
+
+    /// Under a block's last line stands the page's margin to the next block, the largest of those that
+    /// meet there; a heading's first two levels keep room for their divider above it.
+    @Test func marginsStandUnderBlocks() {
+        // "para\n" 0–4, "\n" 5, "## Two\n" 6–12, "text\n" 13–17, "\n" 18, "---\n" 19–22, "\n" 23, "- a\n" 24–27, "- b\n" 28–31, "\n" 32, "end" 33–35.
+        let text = storage("para\n\n## Two\ntext\n\n---\n\n- a\n- b\n\nend")
+        #expect(gap(text, 4) == BlockGap(inside: 0, outside: 24, shared: 0))
+        #expect(abs((gap(text, 12)?.inside ?? 0) - (0.3 * 24 + 1)) < 0.001 && gap(text, 12)?.outside == 16)
+        #expect(gap(text, 17)?.outside == 24 && gap(text, 22)?.outside == 24)
+        #expect(gap(text, 27)?.outside == 4 && gap(text, 31)?.outside == 16)
+        #expect(gap(text, 5) == nil && decoration(text, 6)?.box == .divider(x: 0, right: 0) && decoration(text, 19)?.box == .rule(x: 0, right: 0))
+    }
+
+    @Test func headingsAndTextLookLikeThePage() {
+        // "# Title *em* `c`" 0–15 (em 9–10, c 14), "\n" 17, "###### six" 18–27 (six 25–27).
+        let text = storage("# Title *em* `c`\n\n###### six")
+        let h1 = font(text, 2)
+        #expect(h1.pointSize == 32 && !h1.isFixedPitch && NSFontManager.shared.weight(of: h1) >= 8)
+        #expect(font(text, 9).fontDescriptor.symbolicTraits.contains(.italic) && font(text, 9).pointSize == 32)
+        #expect(font(text, 14).isFixedPitch && abs(font(text, 14).pointSize - 32 * 0.85) < 0.01)
+        #expect(color(text, 2) == style.page.heading && color(text, 25) == style.page.muted)
+        #expect(abs(font(text, 25).pointSize - 13.6) < 0.01)
+        let plain = storage("plain")
+        #expect(font(plain, 0) == style.body && style.body.pointSize == 16 && !style.body.isFixedPitch && color(plain, 0) == style.page.foreground)
+        // The macOS theme tightens its first three heading levels.
+        let system = EditorStyle(theme: .macOS, isDark: false)
+        let tight = NSTextStorage(string: "## Two", attributes: system.baseAttributes)
+        InlineStyle(style: system).apply(MarkdownHighlighter.tokens(in: "## Two"), to: tight)
+        #expect(abs((tight.attribute(.kern, at: 3, effectiveRange: nil) as? CGFloat ?? 0) - (-0.015 * 22)) < 0.001)
+    }
+
+    @Test func inlineConstructsStyleTheirText() {
+        // "**b**" 0–4, "~~s~~" 6–10, "`c`" 12–14, "[t](https://x)" 16–29, "<https://y>" 31–41, "https://z.example/p." 43–62.
+        let text = storage("**b** ~~s~~ `c` [t](https://x) <https://y> https://z.example/p.")
+        #expect(font(text, 2).fontDescriptor.symbolicTraits.contains(.bold) && !font(text, 2).isFixedPitch)
+        #expect(text.attribute(.strikethroughStyle, at: 8, effectiveRange: nil) as? Int == NSUnderlineStyle.single.rawValue)
+        #expect(text.attribute(.link, at: 17, effectiveRange: nil) as? String == "https://x" && color(text, 17) == style.page.accent)
+        #expect(text.attribute(.link, at: 32, effectiveRange: nil) as? String == "https://y")
+        // A bare address is a link on the page, without the full stop that ends the sentence.
+        #expect(text.attribute(.link, at: 43, effectiveRange: nil) as? String == "https://z.example/p" && text.attribute(.link, at: 62, effectiveRange: nil) == nil)
+    }
+
+    /// Inline code is the page's `code`: mono at 85%, in a box the layout manager draws, with `.4em`
+    /// of padding at each end where its backticks are.
+    @Test func inlineCodeIsABox() {
+        // "a `c` b": the backticks at 2 and 4, the code at 3.
+        let text = storage("a `c` b")
+        #expect(font(text, 3).isFixedPitch && abs(font(text, 3).pointSize - 13.6) < 0.001)
+        #expect(text.attribute(.codeBox, at: 2, effectiveRange: nil) != nil && text.attribute(.codeBox, at: 4, effectiveRange: nil) != nil)
+        #expect(text.attribute(.codeBox, at: 1, effectiveRange: nil) == nil && text.attribute(.backgroundColor, at: 3, effectiveRange: nil) == nil)
+        #expect(abs((number(text, .spacer, 2) ?? 0) - 0.4 * 13.6) < 0.001 && abs((number(text, .spacer, 4) ?? 0) - 0.4 * 13.6) < 0.001)
+        #expect(number(text, .spacer, 3) == nil)
+    }
+
+    /// A list's text starts 2 em in per level, where the page has it; its own indentation and marker
+    /// hide, and the page's marker is drawn: a disc, a circle, squares, the number, a checkbox.
+    @Test func listItemsStartWhereThePageHasThem() {
+        // "- a\n" 0–3, "  - b\n" 4–9, "    - c\n" 10–17, "\n" 18, "1. one\n" 19–25, "1. two\n" 26–32, "\n" 33, "- [ ] todo\n" 34–44, "- [x] done" 45–54.
+        let (text, resolved) = styled("- a\n  - b\n    - c\n\n1. one\n1. two\n\n- [ ] todo\n- [x] done")
+        func marker(_ index: Int) -> ListMarker? { text.attribute(.listMarker, at: index, effectiveRange: nil) as? ListMarker }
+        #expect(marker(2) == ListMarker(kind: .disc, x: 32) && marker(8) == ListMarker(kind: .circle, x: 64) && marker(16) == ListMarker(kind: .square, x: 96))
+        #expect(paragraph(text, 2)?.headIndent == 32 && paragraph(text, 8)?.headIndent == 64 && paragraph(text, 16)?.firstLineHeadIndent == 96)
+        #expect(isHidden(resolved, 0) && isHidden(resolved, 1) && !isHidden(resolved, 2) && isHidden(resolved, 4) && isHidden(resolved, 7) && !isHidden(resolved, 8))
+        // The page counts from the list's start, whatever the source repeats.
+        #expect(marker(22) == ListMarker(kind: .number("1. "), x: 32) && marker(29) == ListMarker(kind: .number("2. "), x: 32))
+        // A task's box stands 1.5 em left of the text's place, the text after it; the box's room is a blank on the `[`.
+        #expect(marker(40) == ListMarker(kind: .task(checked: false), x: 32, boxOffset: 2) && marker(51)?.kind == .task(checked: true))
+        #expect(paragraph(text, 40)?.headIndent == 8)
+        #expect(abs((number(text, .spacer, 36) ?? 0) - (12 + 4.4 + InlineStyle.width(of: " ", in: style.body))) < 0.001)
+        #expect(isHidden(resolved, 34) && isHidden(resolved, 39) && !isHidden(resolved, 40))
+        // Items of a tight list are a quarter em apart.
+        #expect(gap(text, 3)?.outside == 0 || gap(text, 3) == nil)
+        #expect(gap(text, 25)?.outside == 4)
+    }
+
+    /// Quotes are bars at their levels' places with muted text; a callout is a box from its level's
+    /// place with its padding, its title after the icon's room, and nothing of it but the title when
+    /// it is folded shut.
+    @Test func quotesAndCalloutsAreLevels() {
+        // "> q\n" 0–3, "> > n\n" 4–9, "\n" 10, "> [!tip] Hi\n" 11–22, "> body\n" 23–29, "\n" 30, "> [!Warning]-\n" 31–44, "> hidden\n" 45–53, "\n" 54, "after" 55–59.
+        let (text, resolved) = styled("> q\n> > n\n\n> [!tip] Hi\n> body\n\n> [!Warning]-\n> hidden\n\nafter")
+        #expect(decoration(text, 2)?.levels == [.quote(x: 0)] && decoration(text, 8)?.levels == [.quote(x: 0), .quote(x: 20)])
+        #expect(paragraph(text, 2)?.headIndent == 20 && paragraph(text, 8)?.headIndent == 40 && paragraph(text, 2)?.tailIndent == -16)
+        #expect(color(text, 2) == style.page.muted && color(text, 55) == style.page.foreground)
+        let tip = style.calloutColor(for: .tip)
+        #expect(decoration(text, 20)?.levels == [.callout(type: "tip", x: 0, right: 0)] && decoration(text, 25)?.levels == [.callout(type: "tip", x: 0, right: 0)])
+        #expect(font(text, 20) == style.calloutTitleFont && color(text, 20) == tip && color(text, 25) == style.page.foreground)
+        let title = text.attribute(.calloutTitle, at: 20, effectiveRange: nil) as? CalloutTitle
+        #expect(title == CalloutTitle(type: "tip", x: 16, defaultTitle: nil) && text.attribute(.calloutTitle, at: 25, effectiveRange: nil) == nil)
+        #expect(paragraph(text, 20)?.headIndent == 16 + 18 + 8 && paragraph(text, 25)?.headIndent == 16 && paragraph(text, 25)?.tailIndent == -16)
+        // 12 px of padding above the title and under the last line, 8 px between the title and its content.
+        #expect(number(text, .spaceAbove, 20) == 12 && gap(text, 22) == BlockGap(inside: 8, outside: 0, shared: 1))
+        #expect(gap(text, 29)?.inside == 12 && gap(text, 29)?.outside == 16 && gap(text, 29)?.shared == 0)
+        // Folded shut: the title, with the page's chevron, and its padding; the content has no line.
+        let folded = text.attribute(.calloutTitle, at: 44, effectiveRange: nil) as? CalloutTitle
+        #expect(folded == CalloutTitle(type: "warning", x: 16, defaultTitle: "Warning", isOpen: false))
+        #expect(gap(text, 44)?.inside == 12 && line(text, 47) == .collapsed && isHidden(resolved, 47) && gap(text, 53)?.outside == 16)
+        // The theme's callout colors, the system's in the macOS theme.
+        #expect(style.calloutColor(for: .danger) == NSColor(rgb: Theme.github.calloutPalette!.light.danger))
+        #expect(EditorStyle(theme: .macOS, isDark: false).calloutColor(for: .tip) == .systemTeal)
+    }
+
+    /// A fenced block is the page's `pre`: a box whose padding the fence lines are (their text, the
+    /// language too, hidden), the code 16 px in, mono at 85%, a long line cut at the box's edge and not
+    /// wrapped. Indented code has the padding around it.
+    @Test func codeBlocksArePaddedBoxes() {
+        // "```swift\n" 0–8, "let x\n" 9–14, "```\n" 15–18, "\n" 19, "    indented\n" 20–32, "\n" 33, "end" 34–36.
+        let (text, resolved) = styled("```swift\nlet x\n```\n\n    indented\n\nend")
+        let box = BlockDecoration.Box.code(x: 0, right: 0)
+        #expect(decoration(text, 0)?.box == box && decoration(text, 9)?.box == box && decoration(text, 15)?.box == box && decoration(text, 34) == nil)
+        #expect(isHidden(resolved, 0) && isHidden(resolved, 7) && isHidden(resolved, 15) && !isHidden(resolved, 9))
+        #expect(font(text, 9).isFixedPitch && abs(font(text, 9).pointSize - 13.6) < 0.001 && paragraph(text, 9)?.headIndent == 16)
+        #expect(paragraph(text, 9)?.lineBreakMode == .byClipping && paragraph(text, 9)?.tailIndent == -InlineStyle.lineFragmentPadding)
+        #expect(paragraph(text, 34)?.lineBreakMode == .byWordWrapping)
+        #expect(gap(text, 18)?.outside == 16 && gap(text, 14) == nil)
+        // The four spaces that make it code are not the page's.
+        #expect(isHidden(resolved, 20) && isHidden(resolved, 23) && !isHidden(resolved, 24))
+        #expect(number(text, .spaceAbove, 24) == 16 && gap(text, 32) == BlockGap(inside: 16, outside: 16, shared: 0))
+    }
+
+    /// The page reads a line break inside a paragraph as a space and sets the lines as one text: the
+    /// break is a blank of a space's width. A hard break stays a break. In raw HTML the lines of one
+    /// text are joined the same way, and a line of tags alone takes no room.
+    @Test func softBreaksJoinLines() {
+        // "one\n" 0–3, "two  \n" 4–9, "three\n" 10–15, "\n" 16, `<p align="center">` 17–34, "\n" 35, "<b>x</b>\n" 36–44, "<i>y</i>\n" 45–53, "</p>" 54–57.
+        let text = storage("one\ntwo  \nthree\n\n<p align=\"center\">\n<b>x</b>\n<i>y</i>\n</p>\n\nend")
+        let space = InlineStyle.width(of: " ", in: style.body)
+        #expect(number(text, .spacer, 3) == space && number(text, .spacer, 9) == nil && number(text, .spacer, 15) == nil)
+        #expect(gap(text, 3) == nil && gap(text, 15)?.outside == 16)
+        #expect(line(text, 17) == .collapsed && number(text, .spacer, 35) == nil)
+        #expect(number(text, .spacer, 44) == space && number(text, .spacer, 53) == nil)
+        #expect(paragraph(text, 39)?.alignment == .center && paragraph(text, 48)?.alignment == .center && paragraph(text, 0)?.alignment != .center)
+        #expect(line(text, 54) == .collapsed && gap(text, 58)?.outside == 16)
+        let facts = InlineStyle.Facts(text: "one\ntwo  \nthree\n\nend")
+        #expect(facts.softBreaks == [0] && facts.joined == [NSRange(location: 0, length: 9)])
+    }
+
+    /// An image stands in its text like the page's `<img>`: on the baseline, its own size unless the
+    /// column is narrower, on the first character of its source; the rest hides (`MarkerIndex`). The
+    /// caret's paragraph keeps the picture it has under its source.
+    @Test func imagesStandInTheirText() {
+        let picture = NSImage(size: NSSize(width: 100, height: 40))
+        // "![a](a.png) text\n" 0–16, "\n" 17, "end" 18–20.
+        let text = "![a](a.png) text\n\nend"
+        let (shown, resolved) = styled(text, images: { $0 == "a.png" ? picture : nil })
+        #expect(resolved.images == [0])
+        let standing = shown.attribute(.mathPicture, at: 0, effectiveRange: nil) as? MathPicture
+        #expect(standing?.size == NSSize(width: 100, height: 40) && standing?.baseline == 40 && standing?.standsOnBaseline == true)
+        #expect(shown.attribute(.mathPicture, at: 1, effectiveRange: nil) == nil && shown.attribute(.inlineImage, at: 16, effectiveRange: nil) == nil)
+        let narrow = styled(text, textWidth: 50, images: { _ in picture }).storage
+        #expect((narrow.attribute(.mathPicture, at: 0, effectiveRange: nil) as? MathPicture)?.size == NSSize(width: 50, height: 20))
+        var asked = 0
+        let (revealed, none) = styled(text, revealed: NSRange(location: 0, length: 17), images: { _ in asked += 1; return picture }, loadedImages: { _ in picture })
+        #expect(none.images.isEmpty && asked == 0 && revealed.attribute(.mathPicture, at: 0, effectiveRange: nil) == nil)
+        #expect((revealed.attribute(.inlineImage, at: 16, effectiveRange: nil) as? InlineImage)?.size == NSSize(width: 100, height: 40))
+    }
+
+    /// A table is its picture: asked for with its Markdown and the room it has, set on the first
+    /// character of its last line in a line of the picture's own height; all else of it hides.
+    @Test func tablesArePictures() {
+        let picture = NSImage(size: NSSize(width: 120, height: 73))
+        var asked: [(String, CGFloat)] = []
+        // "| a | b |\n" 0–9, "|---|---|\n" 10–19, "| `c` | 2 |\n" 20–31, "\n" 32, "end" 33–35.
+        let (text, resolved) = styled("| a | b |\n|---|---|\n| `c` | 2 |\n\nend", textWidth: 600, tables: { source, width in
+            asked.append((source, width))
+            return picture
+        })
+        #expect(asked.count == 1 && asked.first?.0 == "| a | b |\n|---|---|\n| `c` | 2 |" && asked.first?.1 == 600)
+        #expect(resolved.tables == [0])
+        #expect((text.attribute(.mathPicture, at: 20, effectiveRange: nil) as? MathPicture)?.size == NSSize(width: 120, height: 73))
+        #expect(line(text, 20) == .collapsed && gap(text, 31)?.outside == 16)
+        #expect(isHidden(resolved, 0) && isHidden(resolved, 9) && isHidden(resolved, 21) && !isHidden(resolved, 20) && !isHidden(resolved, 31))
+        // Nothing in a cell is laid out on its own under the picture.
+        #expect(text.attribute(.spacer, at: 22, effectiveRange: nil) == nil && text.attribute(.codeBox, at: 23, effectiveRange: nil) == nil)
+        let revealed = styled("| a | b |\n|---|---|\n| 1 | 2 |\n\nend", revealed: NSRange(location: 0, length: 30), tables: { _, _ in picture }).resolved
+        #expect(revealed.tables.isEmpty)
+    }
+
     @Test func drawsMathInPlaceOfItsTeX() {
         let picture = MathPicture(image: NSImage(size: NSSize(width: 300, height: 60)), size: NSSize(width: 300, height: 60), baseline: 40)
-        // "a $x$ b\n" 0–7 (token 2–4), "$$z$$\n" 8–13, "```math\n" 14–21, "y\n" 22–23, "```" 24–26.
-        let text = "a $x$ b\n$$z$$\n```math\ny\n```"
+        // "a $x$ b\n" 0–7 (token 2–4), "\n" 8, "$$z$$\n" 9–14, "\n" 15, "```math\n" 16–23, "y\n" 24–25, "```" 26–28.
+        let text = "a $x$ b\n\n$$z$$\n\n```math\ny\n```"
         let storage = NSTextStorage(string: text, attributes: style.baseAttributes)
         var asked: [String] = []
         let resolved = InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text), to: storage, math: { tex, display in
@@ -75,362 +270,164 @@ import UncialCore
             return tex == "z" ? nil : picture
         }, revealed: NSRange(location: 0, length: 0), textWidth: 200)
         #expect(asked == ["x:false", "z:true", "y:true"])
-        #expect(resolved.math == [2: 2, 14: 24])
+        #expect(resolved.math == [2: 2, 16: 26])
         // Fitted to the text width, baseline scaled along.
         let inline = storage.attribute(.mathPicture, at: 2, effectiveRange: nil) as? MathPicture
         #expect(inline?.size == NSSize(width: 200, height: 40) && inline?.baseline == 27)
-        #expect(storage.attribute(.mathPicture, at: 8, effectiveRange: nil) == nil && storage.attribute(.mathPicture, at: 3, effectiveRange: nil) == nil)
-        #expect((storage.attribute(.mathPicture, at: 24, effectiveRange: nil) as? MathPicture)?.size.width == 200)
-        #expect(decoration(storage, 22) == nil && decoration(storage, 14) == nil)
-        #expect(paragraph(storage, 24)?.alignment == .center && paragraph(storage, 0)?.alignment != .center)
+        #expect(storage.attribute(.mathPicture, at: 9, effectiveRange: nil) == nil && storage.attribute(.mathPicture, at: 3, effectiveRange: nil) == nil)
+        #expect((storage.attribute(.mathPicture, at: 26, effectiveRange: nil) as? MathPicture)?.size.width == 200)
+        #expect(decoration(storage, 24) == nil && decoration(storage, 16) == nil)
+        #expect(paragraph(storage, 26)?.alignment == .center && paragraph(storage, 0)?.alignment != .center)
         // A revealed formula stays TeX.
         let shown = NSTextStorage(string: text, attributes: style.baseAttributes)
         let none = InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text), to: shown, math: { _, _ in picture }, revealed: NSRange(location: 0, length: 8), textWidth: 200)
-        #expect(none.math == [8: 8, 14: 24] && shown.attribute(.mathPicture, at: 2, effectiveRange: nil) == nil)
+        #expect(none.math == [9: 9, 16: 26] && shown.attribute(.mathPicture, at: 2, effectiveRange: nil) == nil)
     }
 
-    /// Outside the caret's line the text takes the page's look: the system font at the theme's
-    /// body and heading sizes, its line height, a divider under h1 and h2.
-    @Test func rendersHeadingsAndTextLikeThePage() {
-        // "# Title *em* `c`" 0–15 (em 9–10, c 14), "###### six" 17–26 (six 24–26).
-        let text = storage("# Title *em* `c`\n###### six")
-        let h1 = font(text, 2)
-        #expect(h1.pointSize == 32 && !h1.isFixedPitch && NSFontManager.shared.weight(of: h1) >= 8)
-        #expect(font(text, 9).fontDescriptor.symbolicTraits.contains(.italic) && font(text, 9).pointSize == 32)
-        #expect(font(text, 14).isFixedPitch && abs(font(text, 14).pointSize - 32 * 0.85) < 0.01)
-        #expect(color(text, 0) == style.muted && color(text, 17) == style.muted)
-        #expect(abs(font(text, 24).pointSize - 13.6) < 0.01 && color(text, 24) == style.muted)
-        #expect(decoration(text, 0) == "heading" && decoration(text, 17) == nil)
-        #expect((paragraph(text, 0)?.paragraphSpacing ?? 0) == 10 && (paragraph(text, 17)?.paragraphSpacing ?? 0) == 0)
-        let plain = storage("plain")
-        #expect(font(plain, 0) == style.body && style.body.pointSize == 16 && !style.body.isFixedPitch)
-        #expect(abs((paragraph(plain, 0)?.lineHeightMultiple ?? 0) - style.lineHeightMultiple(for: style.body, lineHeight: 1.5)) < 0.001)
-    }
-
-    /// The caret's lines keep the source look: SF Mono, the source coloring, nothing hidden by attributes.
-    @Test func revealedLinesKeepTheSourceLook() {
-        // "# Title\n" 0–7, "text `c`\n" 8–16, "- item" 17–22.
-        let text = "# Title\ntext `c`\n- item"
-        let shown = NSTextStorage(string: text, attributes: style.baseAttributes)
-        InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text), to: shown, revealed: NSRange(location: 8, length: 9))
-        #expect(font(shown, 2).pointSize == 32 && font(shown, 20) == style.body)
-        #expect(font(shown, 8) == style.regular && font(shown, 14) == style.regular)
-        #expect(color(shown, 14) == style.code && shown.attribute(.backgroundColor, at: 14, effectiveRange: nil) == nil)
-        #expect(paragraph(shown, 8)?.headIndent == 0 && paragraph(shown, 17)?.headIndent ?? 0 > 0)
-        let heading = NSTextStorage(string: text, attributes: style.baseAttributes)
-        InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text), to: heading, revealed: NSRange(location: 0, length: 8))
+    /// The caret's lines keep the source look, SF Mono and the source coloring, in the line box their
+    /// block has on the page, the text in its middle: the lines around them stay where they are. A
+    /// blank line the caret is on stands in the margin it is in.
+    @Test func revealedLinesKeepTheSourceLookInTheirLineBox() {
+        // "# Title\n" 0–7, "\n" 8, "text `c`\n" 9–17, "\n" 18, "- item" 19–24.
+        let text = "# Title\n\ntext `c`\n\n- item"
+        let shown = styled(text, revealed: NSRange(location: 9, length: 9)).storage
+        #expect(font(shown, 2).pointSize == 32 && font(shown, 23) == style.body)
+        #expect(font(shown, 9) == style.regular && font(shown, 15) == style.regular)
+        #expect(color(shown, 15) == style.code && shown.attribute(.codeBox, at: 15, effectiveRange: nil) == nil)
+        #expect(line(shown, 9) == style.revealedLine(height: 24) && gap(shown, 17)?.outside == 16)
+        let heading = styled(text, revealed: NSRange(location: 0, length: 8)).storage
         #expect(font(heading, 2) == style.bold && color(heading, 0) == style.accent && decoration(heading, 0) == nil)
+        #expect(line(heading, 2)?.height == 40 && abs((gap(heading, 7)?.height ?? 0) - (0.3 * 32 + 1 + 16)) < 0.001)
+        // The item's text stays where the page has it: its marker shows left of it.
+        let item = styled(text, revealed: NSRange(location: 19, length: 6)).storage
+        #expect(abs((paragraph(item, 19)?.firstLineHeadIndent ?? 0) - (32 - InlineStyle.width(of: "- ", in: style.regular))) < 0.001 && paragraph(item, 19)?.headIndent == 32)
+        // A blank line takes the room of the margin it stands in, which the line before gives up.
+        let blank = styled(text, revealed: NSRange(location: 18, length: 1)).storage
+        #expect(line(blank, 18)?.height == 16 && gap(blank, 17) == nil && gap(shown, 17)?.outside == 16)
         #expect(InlineStyle.complement(of: NSRange(location: 8, length: 9), in: NSRange(location: 0, length: 23)) == [NSRange(location: 0, length: 8), NSRange(location: 17, length: 6)])
         #expect(InlineStyle.complement(of: NSRange(location: 0, length: 0), in: NSRange(location: 0, length: 23)) == [NSRange(location: 0, length: 23)])
     }
 
-    /// The caret's lines take the page's rhythm in the source font, their text centered in each line
-    /// (the room for the band around them is added in layout, by `ThemedTextView`).
-    @Test func revealedLinesTakeThePageRhythm() {
-        // "a\n" 0–1, "b\n" 2–3, "c\n" 4–5, "d\n" 6–7, "e" 8.
-        let text = "a\nb\nc\nd\ne"
-        let shown = NSTextStorage(string: text, attributes: style.baseAttributes)
-        InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text), to: shown, revealed: NSRange(location: 2, length: 6))
-        let layoutManager = NSLayoutManager()
-        shown.addLayoutManager(layoutManager)
-        let container = NSTextContainer(size: NSSize(width: 400, height: 1000))
-        layoutManager.addTextContainer(container)
-        layoutManager.ensureLayout(for: container)
-        #expect(font(shown, 4) == style.regular && font(shown, 8) == style.body)
-        for index in [2, 4, 6] {
-            // The fragment, and the mono line box inside it found from the baseline.
-            let glyph = layoutManager.glyphIndexForCharacter(at: index)
-            let rect = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-            let top = rect.minY + layoutManager.location(forGlyphAt: glyph).y - layoutManager.defaultBaselineOffset(for: style.regular)
-            let bottom = top + layoutManager.defaultLineHeight(for: style.regular)
-            #expect(abs(rect.height - style.regular.pointSize * 1.5) < 0.01, "line at \(index): \(rect)")
-            #expect(abs((top - rect.minY) - (rect.maxY - bottom)) < 0.01, "line at \(index): text from \(top) to \(bottom) in \(rect)")
+    /// What the page writes itself stands for its source as a picture of that text on one character,
+    /// the rest hidden: the emoji of a shortcode, read where the page reads it (not in code), and a
+    /// footnote's number, counted in the order of the first references whatever the labels are.
+    @Test func emojiAndFootnoteNumbersStandForTheirSource() {
+        // ":tada:" 0–5, "`:tada:`" 7–14, ":nosuch:" 16–23.
+        let (emoji, hidden) = styled(":tada: `:tada:` :nosuch:")
+        let picture = emoji.attribute(.mathPicture, at: 0, effectiveRange: nil) as? MathPicture
+        #expect(picture?.isText == true && (picture?.size.width ?? 0) > 8)
+        #expect(isHidden(hidden, 1) && isHidden(hidden, 5) && !isHidden(hidden, 0) && !isHidden(hidden, 6))
+        #expect(emoji.attribute(.mathPicture, at: 8, effectiveRange: nil) == nil && emoji.attribute(.mathPicture, at: 16, effectiveRange: nil) == nil && !isHidden(hidden, 17))
+        // A pass that changes nothing finds the very picture that is there.
+        #expect(styled(":tada: `:tada:` :nosuch:").storage.attribute(.mathPicture, at: 0, effectiveRange: nil) as? MathPicture === picture)
+        #expect(styled(":tada:", revealed: NSRange(location: 0, length: 6)).storage.attribute(.mathPicture, at: 0, effectiveRange: nil) == nil)
+
+        // "a[^b] c[^a] d[^b]\n" 0–17 (labels at 3, 9, 15), "\n" 18, "[^a]: first\n" 19–30 (text 25–29), "[^b]: second\n" 31–43 (text 37–42), "    more" 44–51.
+        let text = "a[^b] c[^a] d[^b]\n\n[^a]: first\n[^b]: second\n    more"
+        #expect(InlineStyle.Facts(text: text).references == [1: 1, 7: 2, 13: 1])
+        let (notes, resolved) = styled(text)
+        let first = notes.attribute(.mathPicture, at: 3, effectiveRange: nil) as? MathPicture
+        #expect(first?.isText == true && first === notes.attribute(.mathPicture, at: 15, effectiveRange: nil) as? MathPicture)
+        #expect(first !== notes.attribute(.mathPicture, at: 9, effectiveRange: nil) as? MathPicture && notes.attribute(.mathPicture, at: 9, effectiveRange: nil) != nil)
+        #expect(notes.attribute(.link, at: 3, effectiveRange: nil) as? String == "#fn-b")
+        // The number stands a third of the text's size and a pixel above the baseline, in a line box of its own that the line holds.
+        let reach = notes.attribute(.lineReach, at: 3, effectiveRange: nil) as? LineReach
+        #expect((reach?.above ?? 0) > (line(notes, 0)?.baseline ?? 0) && abs((first?.baseline ?? 0) - ceil(CTFontGetAscent(style.body.withSize(12))) - (16.0 / 3 + 1)) < 0.001)
+        // The definitions, where they are written, as the page sets its footnotes: numbered, small, muted, under a rule.
+        func marker(_ index: Int) -> ListMarker? { notes.attribute(.listMarker, at: index, effectiveRange: nil) as? ListMarker }
+        #expect(marker(25) == ListMarker(kind: .number("2. "), x: 2 * 13.6, scale: 0.85, color: style.page.muted) && marker(37)?.kind == .number("1. "))
+        #expect(abs(font(notes, 25).pointSize - 13.6) < 0.001 && color(notes, 25) == style.page.muted && paragraph(notes, 25)?.headIndent == 2 * 13.6)
+        #expect(isHidden(resolved, 19) && isHidden(resolved, 24) && !isHidden(resolved, 25) && isHidden(resolved, 44) && !isHidden(resolved, 48))
+        #expect(gap(notes, 17)?.outside == 32 && number(notes, .spaceAbove, 25) == 1 + 8 + 16 && decoration(notes, 25)?.box == .overline(x: 0, right: 0))
+        #expect(gap(notes, 30)?.outside == 16 && number(notes, .spaceAbove, 37) == nil && decoration(notes, 37) == nil)
+        #expect((notes.attribute(.trailingText, at: 25, effectiveRange: nil) as? TrailingText)?.text == "↩" && notes.attribute(.trailingText, at: 37, effectiveRange: nil) == nil)
+        // The footnote referred to twice has two links back, the second with its number raised, which the line holds.
+        #expect((notes.attribute(.trailingText, at: 48, effectiveRange: nil) as? TrailingText)?.repeats == 2 && notes.attribute(.lineReach, at: 51, effectiveRange: nil) != nil)
+        #expect((notes.attribute(.trailingText, at: 25, effectiveRange: nil) as? TrailingText)?.repeats == 1 && notes.attribute(.lineReach, at: 29, effectiveRange: nil) == nil)
+    }
+
+    /// The page shows nothing of a link reference definition: its line has no height and no margin of
+    /// its own, and one that starts a paragraph leaves the paragraph's text.
+    @Test func definitionsAreNotShown() {
+        // "para\n" 0–4, "\n" 5, "[ref]: https://x\n" 6–22, "\n" 23, "Use [ref].\n" 24–34, "\n" 35, "[lead]: /y\n" 36–46, "then [lead] text" 47–62.
+        let (text, resolved) = styled("para\n\n[ref]: https://x\n\nUse [ref].\n\n[lead]: /y\nthen [lead] text")
+        #expect(line(text, 6) == .collapsed && isHidden(resolved, 6) && isHidden(resolved, 21) && gap(text, 22) == nil)
+        #expect(gap(text, 4)?.outside == 16)
+        #expect(text.attribute(.link, at: 29, effectiveRange: nil) as? String == "https://x")
+        // A definition at a paragraph's start is hidden, and no space stands between it and the text.
+        #expect(isHidden(resolved, 36) && isHidden(resolved, 45) && !isHidden(resolved, 47))
+        #expect(number(text, .spacer, 46) == 0 && line(text, 36)?.height == 24)
+        // Revealed, it is a line of source.
+        let shown = styled("para\n\n[ref]: https://x\n\nend", revealed: NSRange(location: 6, length: 17)).storage
+        #expect(line(shown, 6) == style.revealedLine(height: 24) && font(shown, 6) == style.regular)
+    }
+
+    /// The front matter is the page's folded block, drawn like a table: asked for with its source,
+    /// set on the first character of its last line, all else hidden, the block's margin under it.
+    /// Nothing between the delimiters shows nothing, as on the page.
+    @Test func frontMatterIsThePagesFoldedBlock() {
+        let picture = NSImage(size: NSSize(width: 600, height: 20))
+        var asked: [String] = []
+        // "---\n" 0–3, "title: T\n" 4–12, "---\n" 13–16, "\n" 17, "body" 18–21.
+        let text = "---\ntitle: T\n---\n\nbody"
+        #expect(InlineStyle.Facts(text: text).frontMatter == NSRange(location: 0, length: 16))
+        let (folded, resolved) = styled(text, tables: { source, _ in
+            asked.append(source)
+            return picture
+        })
+        #expect(asked == ["---\ntitle: T\n---"] && resolved.tables == [0])
+        // The block's 16 px meet the margin above the first block of the text: 24 px above a heading.
+        #expect(gap(styled("---\ntitle: T\n---\n\n# Heading").storage, 16)?.outside == 24)
+        #expect((folded.attribute(.mathPicture, at: 13, effectiveRange: nil) as? MathPicture)?.size == NSSize(width: 600, height: 20))
+        #expect(line(folded, 0) == .collapsed && line(folded, 13) == .collapsed && gap(folded, 16)?.outside == 16)
+        #expect(isHidden(resolved, 0) && isHidden(resolved, 12) && !isHidden(resolved, 13) && isHidden(resolved, 14) && !isHidden(resolved, 16))
+        // Before the picture is here its room is: one line of the folded block's size, none of the source.
+        let (waiting, pending) = styled(text)
+        #expect(line(waiting, 0) == .collapsed && abs((line(waiting, 13)?.height ?? 0) - 0.85 * 16 * 1.5) < 0.001 && gap(waiting, 16)?.outside == 16)
+        #expect(isHidden(pending, 0) && isHidden(pending, 5) && isHidden(pending, 13) && !isHidden(pending, 3))
+        // Under the caret it is the source; and front matter the page shows as written is that until its picture comes.
+        let shown = styled(text, revealed: NSRange(location: 0, length: 17), tables: { _, _ in picture })
+        #expect(shown.resolved.tables.isEmpty && font(shown.storage, 5) == style.regular)
+        #expect(font(styled("---\njust text\n---\n\nbody").storage, 5).isFixedPitch)
+        var blank = 0
+        let (empty, none) = styled("---\n---\n\nbody", tables: { _, _ in blank += 1; return picture })
+        #expect(blank == 0 && line(empty, 0) == .collapsed && isHidden(none, 0) && isHidden(none, 4) && InlineStyle.Facts(text: "---\n---\n\nbody").frontMatterIsBlank)
+    }
+
+    /// With line numbers, a block carries the number the page shows in its gutter: its first line's, a
+    /// callout's content the line's after its title, code every line's (on the code's baseline), fence
+    /// lines none. The caret's lines, which are source, have every line's.
+    @Test func blocksCarryThePagesLineNumbers() {
+        // "# T\n" 0–3, "\n" 4, "para one\n" 5–13, "goes on\n" 14–21, "\n" 22, "```\n" 23–26, "code\n" 27–31, "more\n" 32–36, "```\n" 37–40, "\n" 41,
+        // "- a\n" 42–45, "- b\n" 46–49, "\n" 50, "> [!note] N\n" 51–62, "> body" 63–68.
+        let text = "# T\n\npara one\ngoes on\n\n```\ncode\nmore\n```\n\n- a\n- b\n\n> [!note] N\n> body"
+        func numbered(revealed: NSRange = NSRange(location: 0, length: 0)) -> NSTextStorage {
+            let storage = NSTextStorage(string: text, attributes: style.baseAttributes)
+            InlineStyle(style: style, numbersLines: true).apply(MarkdownHighlighter.tokens(in: text), to: storage, revealed: revealed)
+            return storage
         }
+        func number(_ storage: NSTextStorage, _ index: Int) -> LineNumber? { storage.attribute(.lineNumber, at: index, effectiveRange: nil) as? LineNumber }
+        let page = numbered()
+        // A heading's number is as heavy as the heading (it is the heading's `::before` on the page).
+        #expect(number(page, 2) == LineNumber(1, weight: .semibold) && number(page, 5) == LineNumber(3) && number(page, 14) == nil)
+        #expect(number(page, 23) == nil && number(page, 27) == LineNumber(7, onBaseline: true) && number(page, 32) == LineNumber(8, onBaseline: true) && number(page, 37) == nil)
+        // A callout's number stands at the top of its box; its content's is the next line's.
+        #expect(number(page, 44) == LineNumber(11) && number(page, 48) == LineNumber(12) && number(page, 60) == LineNumber(14, place: .top) && number(page, 65) == LineNumber(15))
+        #expect(number(storage(text), 2) == nil)
+        let source = numbered(revealed: NSRange(location: 5, length: 17))
+        #expect(number(source, 5) == LineNumber(3, onBaseline: true) && number(source, 14) == LineNumber(4, onBaseline: true) && number(source, 2) == LineNumber(1, weight: .semibold))
     }
 
-    @Test func inlineConstructsStyleTheirText() {
-        let text = storage("**b** ~~s~~ `c` [t](https://x) <https://y>")
-        #expect(font(text, 2).fontDescriptor.symbolicTraits.contains(.bold) && color(text, 0) == style.muted && !font(text, 2).isFixedPitch)
-        #expect(text.attribute(.strikethroughStyle, at: 8, effectiveRange: nil) as? Int == NSUnderlineStyle.single.rawValue)
-        #expect(color(text, 13) == style.foreground && font(text, 13).isFixedPitch && text.attribute(.backgroundColor, at: 13, effectiveRange: nil) != nil)
-        #expect(text.attribute(.link, at: 17, effectiveRange: nil) as? String == "https://x" && color(text, 17) == style.accent)
-        #expect(text.attribute(.link, at: 31, effectiveRange: nil) as? String == "https://y")
-    }
-
-    @Test func listsHangQuotesIndentCodeDecorates() {
-        // "- item\n" 0–6, "> q\n" 7–10, "```\n" 11–14, "x\n" 15–16, "```\n" 17–20, "---\n" 21–24, "- [x] done" 25–34 (box 27–29).
-        let text = storage("- item\n> q\n```\nx\n```\n---\n- [x] done")
-        #expect(abs((paragraph(text, 3)?.headIndent ?? 0) - width("• ", style.body)) < 0.01 && paragraph(text, 3)?.firstLineHeadIndent == 0)
-        #expect(color(text, 0) == style.foreground)
-        #expect(paragraph(text, 9)?.firstLineHeadIndent == InlineStyle.quoteIndent && decoration(text, 9) == "quote:1")
-        #expect(decoration(text, 15) == "code" && color(text, 15) == style.foreground && font(text, 15).isFixedPitch)
-        #expect(decoration(text, 11) == "code" && color(text, 11) == style.muted)
-        #expect(paragraph(text, 15)?.headIndent == InlineStyle.codeIndent)
-        #expect(decoration(text, 21) == "rule")
-        #expect(text.attribute(.taskBox, at: 27, effectiveRange: nil) as? String == "checked")
-        // The box's middle character is kerned out to the box's room; the item hangs by the visible prefix plus that room.
-        let kern = text.attribute(.kern, at: 28, effectiveRange: nil) as? CGFloat
-        #expect(abs((kern ?? 0) - (InlineStyle.taskBoxWidth - width("x", style.body))) < 0.001)
-        #expect(abs((paragraph(text, 31)?.headIndent ?? 0) - (width("• x ", style.body) + (kern ?? 0))) < 0.01)
-    }
-
-    @Test func calloutsTintHangAndTitleTheirFirstLine() {
-        // Lines: title 0–10, body 12–17, deeper 19–29, plain quote 31–33, after 35–39.
-        let text = "> [!tip] Hi\n> body\n> > deeper\n\n> q\nafter"
-        let storage = storage(text)
-        let tip = style.calloutColor(for: .tip)
-        #expect(decoration(storage, 0) == "callout:tip" && decoration(storage, 12) == "callout:tip" && decoration(storage, 19) == "callout:tip|quote")
-        #expect(decoration(storage, 31) == "quote:1" && decoration(storage, 35) == nil)
-        #expect(font(storage, 9) == style.calloutTitleFont && color(storage, 9) == tip)
-        #expect(color(storage, 14) == style.foreground && color(storage, 32) == style.muted)
-        #expect(paragraph(storage, 0)?.firstLineHeadIndent == InlineStyle.quoteIndent + InlineStyle.calloutIconSize + InlineStyle.calloutIconGap)
-        #expect(paragraph(storage, 0)?.paragraphSpacingBefore == InlineStyle.calloutPadding)
-        #expect(paragraph(storage, 12)?.headIndent == InlineStyle.quoteIndent && paragraph(storage, 19)?.headIndent == 2 * InlineStyle.quoteIndent)
-        #expect(paragraph(storage, 19)?.paragraphSpacing == InlineStyle.calloutPadding && paragraph(storage, 12)?.paragraphSpacing == 0)
-        let title = storage.attribute(.calloutTitle, at: 0, effectiveRange: nil) as? CalloutTitle
-        #expect(title?.type == "tip" && title?.depth == 1 && title?.defaultTitle == nil)
-        #expect(storage.attribute(.calloutTitle, at: 12, effectiveRange: nil) == nil)
-        let untitled = self.storage("> [!Warning]\n> body")
-        #expect((untitled.attribute(.calloutTitle, at: 0, effectiveRange: nil) as? CalloutTitle)?.defaultTitle == "Warning")
-        #expect(color(untitled, 3) == style.muted)
-        // The theme's callout colors, the system's in the macOS theme.
-        #expect(style.calloutColor(for: .danger) == NSColor(rgb: Theme.github.calloutPalette!.light.danger))
-        #expect(EditorStyle(theme: .macOS, isDark: false).calloutColor(for: .tip) == .systemTeal)
-    }
-
-    @Test func layoutManagerPaintsCalloutsAndTheirIcon() {
-        // Lines end at 5, 17, 24 and 29.
-        let storage = storage("plain\n> [!tip] Hi\n> body\nafter")
-        let (layoutManager, container) = layOut(storage, width: 200) { $0.calloutColors = [.tip: .red] }
-        let rep = background(of: layoutManager, in: container, width: 200, height: 200)
-        let ends = [5, 17, 24, 29]
-        func rect(_ line: Int) -> NSRect { layoutManager.lineFragmentRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: ends[line]), effectiveRange: nil) }
-        func pixel(_ x: CGFloat, _ line: Int, _ fraction: CGFloat = 0.5) -> NSColor? {
-            let rect = rect(line)
-            return rep.colorAt(x: Int(x), y: Int(rect.minY + rect.height * fraction))
-        }
-        func isTinted(_ color: NSColor?) -> Bool { color.map { $0.redComponent > 0.95 && $0.greenComponent > 0.8 && $0.greenComponent < 0.95 } ?? false }
-        func isWhite(_ color: NSColor?) -> Bool { color.map { $0.redComponent > 0.99 && $0.greenComponent > 0.99 } ?? false }
-        #expect(isWhite(pixel(150, 0)) && isTinted(pixel(150, 1)) && isTinted(pixel(150, 2)) && isWhite(pixel(150, 3)))
-        // The top corners are rounded: the very corner stays white, a little further in it is tinted.
-        #expect(isWhite(pixel(0.5, 1, 0.02)) && isTinted(pixel(0.5, 1, 0.5)))
-        // The icon (full red) sits in the title line between the container padding + indent and the title.
-        let title = rect(1)
-        var strokes = 0
-        for x in Int(container.lineFragmentPadding + InlineStyle.quoteIndent)...Int(container.lineFragmentPadding + InlineStyle.quoteIndent + InlineStyle.calloutIconSize) {
-            for y in Int(title.minY)...Int(title.maxY - 1) where rep.colorAt(x: x, y: y).map({ $0.redComponent > 0.9 && $0.greenComponent < 0.5 }) == true {
-                strokes += 1
-            }
-        }
-        #expect(strokes > 10)
-    }
-
-    @Test func imagesReserveSpaceAndHideMarkers() {
-        let picture = NSImage(size: NSSize(width: 200, height: 100))
-        func provider(_ destination: String) -> NSImage? { destination == "pic.png" ? picture : nil }
-        let text = "![a](pic.png)\n![b](missing.png)"
-        let wide = NSTextStorage(string: text, attributes: style.baseAttributes)
-        let resolved = InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text), to: wide, images: provider, textWidth: 400)
-        #expect(resolved.images == [0] && resolved.diagrams.isEmpty)
-        #expect(paragraph(wide, 0)?.paragraphSpacing == 108)
-        #expect((wide.attribute(.inlineImage, at: 0, effectiveRange: nil) as? InlineImage)?.size == NSSize(width: 200, height: 100))
-        #expect((paragraph(wide, 14)?.paragraphSpacing ?? 0) == 0)
-        #expect(wide.attribute(.inlineImage, at: 14, effectiveRange: nil) == nil)
-        let narrow = NSTextStorage(string: text, attributes: style.baseAttributes)
-        InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text), to: narrow, images: provider, textWidth: 100)
-        #expect((narrow.attribute(.inlineImage, at: 0, effectiveRange: nil) as? InlineImage)?.size == NSSize(width: 100, height: 50))
-        #expect(paragraph(narrow, 0)?.paragraphSpacing == 58)
-        // A revealed paragraph loads no picture; one that is loaded already stays under its source.
-        let shown = NSTextStorage(string: text, attributes: style.baseAttributes)
-        let none = InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text), to: shown, images: provider, revealed: NSRange(location: 0, length: 14), textWidth: 400)
-        #expect(none.images.isEmpty && shown.attribute(.inlineImage, at: 0, effectiveRange: nil) == nil)
-        let kept = NSTextStorage(string: text, attributes: style.baseAttributes)
-        let some = InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text), to: kept, loadedImages: provider, revealed: NSRange(location: 0, length: 14), textWidth: 400)
-        #expect(some.images == [0] && paragraph(kept, 0)?.paragraphSpacing == 108)
-        #expect((kept.attribute(.font, at: 5, effectiveRange: nil) as? NSFont) == style.regular)
-    }
-
-    @Test func layoutManagerDrawsImagesUnderTheirLine() {
-        let picture = NSImage.filled(with: .red, size: NSSize(width: 40, height: 20))
-        let text = "![a](pic.png)\nafter"
-        let storage = NSTextStorage(string: text, attributes: style.baseAttributes)
-        InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text), to: storage, images: { _ in picture }, textWidth: 400)
-        let (layoutManager, container) = layOut(storage, width: 400)
-        // The page's line height (16 px × 1.5) plus the picture and its gap.
-        let first = layoutManager.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil)
-        #expect(abs(first.height - (24 + 28)) < 1, "first line \(first.height)")
-        let rep = background(of: layoutManager, in: container, width: 400, height: 100)
-        func isRed(_ x: Int, _ y: Int) -> Bool { rep.colorAt(x: x, y: y).map { $0.redComponent > 0.9 && $0.greenComponent < 0.1 } ?? false }
-        let top = Int(first.height - InlineStyle.imageGap / 2 - 20)
-        #expect(isRed(20, top + 2) && isRed(39, top + 10) && isRed(20, top + 18))
-        #expect(!isRed(20, top - 4) && !isRed(20, top + 24) && !isRed(60, top + 10))
-    }
-
-    /// A cell that ends with an emoji is padded on the emoji itself: the kern used to land on its second
-    /// UTF-16 unit, which TextKit ignores, so that row's pipes stood out of line.
-    @Test func paddingAfterAnEmojiLandsOnIt() {
-        let text = storage("|a😀|b|\n|--|--|\n|cccccc|d|")
-        let emoji = ("|a😀|b|" as NSString).range(of: "😀")
-        let kern = text.attribute(.kern, at: emoji.location, effectiveRange: nil) as? CGFloat
-        #expect((kern ?? 0) > 0)
-        #expect(text.attribute(.kern, at: emoji.location + 1, effectiveRange: nil) as? CGFloat == kern)
-    }
-
-    /// Aligning tables grows with the document, not with its square: every cell rebuilt the bold and code
-    /// fonts and scanned every token of the document (185 ms for 100 tables, 471 ms for 200).
-    @Test func tableAlignmentGrowsLinearly() async {
-        func document(tables: Int) -> String {
-            (0..<tables).map { table in
-                "| **name \(table)** | `code` | value |\n|---|:-:|--:|\n"
-                    + (0..<8).map { row in "| alpha \(table) **beta \(row)** | `x\(row)` | \(table * 10 + row) |\n" }.joined() + "\n"
-            }.joined()
-        }
-        // Short, and yielding between runs: other suites' timing tests share the main actor.
-        func time(_ text: String) async -> Duration {
-            let tokens = MarkdownHighlighter.tokens(in: text)
-            var fastest = Duration.seconds(1_000)
-            for _ in 0..<2 {
-                await Task.yield()
-                let storage = NSTextStorage(string: text, attributes: style.baseAttributes)
-                // As `rehighlight()` runs it: inside one editing session.
-                let elapsed = ContinuousClock().measure {
-                    storage.beginEditing()
-                    InlineStyle(style: style).apply(tokens, to: storage, revealed: NSRange(location: 0, length: 0))
-                    storage.endEditing()
-                }
-                fastest = min(fastest, elapsed)
-            }
-            return fastest
-        }
-        let small = await time(document(tables: 50))
-        let large = await time(document(tables: 100))
-        #expect(large < small * 3, "50 tables \(small), 100 tables \(large)")
-    }
-
-    /// A table in a file with Windows line breaks aligns like one with Unix ones: rows were grouped by
-    /// `\n` alone, so with `\r\n` every row stood on its own and nothing was padded.
-    @Test func tablesAlignWithWindowsLineBreaks() {
-        let unix = storage("| a | **b** |\n|:--|--:|\n| cc | d |")
-        let windows = storage("| a | **b** |\r\n|:--|--:|\r\n| cc | d |")
-        func padding(_ text: NSTextStorage) -> [CGFloat] {
-            (0..<text.length).compactMap { text.attribute(.kern, at: $0, effectiveRange: nil) as? CGFloat }
-        }
-        #expect(!padding(unix).isEmpty)
-        #expect(padding(windows) == padding(unix))
-    }
-
-    @Test func tablesAlignByKerningAndStyleTheHeader() {
-        // Lines: "| a | **b** |" 0–12, "|:--|--:|" 14–22, "| cc | d |" 24–33, "| e | ffff |" 35–46.
-        let text = storage("| a | **b** |\n|:--|--:|\n| cc | d |\n| e | ffff |")
-        let bold = NSFontManager.shared.convert(style.body, toHaveTrait: .boldFontMask)
-        func kern(_ index: Int) -> CGFloat? { text.attribute(.kern, at: index, effectiveRange: nil) as? CGFloat }
-        let column0 = max(width(" a ", bold), width(" cc ", style.body), width(" e ", style.body))
-        let column1 = max(width(" b ", bold), width(" d ", style.body), width(" ffff ", style.body))
-        // Padding in points: after the last visible character (left), on the leading space (right).
-        #expect(abs((kern(3) ?? 0) - (column0 - width(" a ", bold))) < 0.01)
-        #expect(abs((kern(5) ?? 0) - (column1 - width(" b ", bold))) < 0.01)
-        #expect(kern(28) == nil && abs((kern(30) ?? 0) - (column1 - width(" d ", style.body))) < 0.01)
-        #expect(abs((kern(38) ?? 0) - (column0 - width(" e ", style.body))) < 0.01 && kern(45) == nil)
-        #expect(font(text, 2).fontDescriptor.symbolicTraits.contains(.bold) && !font(text, 26).fontDescriptor.symbolicTraits.contains(.bold))
-        #expect(color(text, 4) == style.muted && color(text, 0) == style.muted)
-        #expect(decoration(text, 14) == "rule" && color(text, 14) == style.muted)
-        // A revealed row is raw and unpadded; the others keep their columns.
-        let shown = NSTextStorage(string: text.string, attributes: style.baseAttributes)
-        InlineStyle(style: style).apply(MarkdownHighlighter.tokens(in: text.string), to: shown, revealed: NSRange(location: 0, length: 14))
-        #expect(shown.attribute(.kern, at: 3, effectiveRange: nil) == nil)
-        #expect(shown.attribute(.kern, at: 30, effectiveRange: nil) as? CGFloat == kern(30))
-    }
-
-    @Test func footnotesAndHtmlAreStyled() {
-        let text = storage("see[^1] <b>x</b>\n[^1]: note")
-        #expect(font(text, 5).pointSize == 11 && text.attribute(.baselineOffset, at: 5, effectiveRange: nil) as? CGFloat == 5)
-        #expect(color(text, 5) == style.accent && color(text, 3) == style.muted)
-        #expect(color(text, 8) == style.muted && font(text, 11).pointSize == 16)
-        #expect(color(text, 17) == style.muted && color(text, 23) == style.foreground)
-    }
-
-    @Test func fontsFollowTheTextSize() {
-        let big = EditorStyle(theme: .macOS, isDark: false, size: 26)
-        #expect(big.regular.pointSize == 26 && big.bold.pointSize == 26 && big.italic.pointSize == 26)
-        #expect(big.body.pointSize == 30 && big.heading(level: 1).pointSize == 52 && big.heading(level: 6).pointSize == 26)
-        #expect(big.codeFont(within: big.body).pointSize == 25.5)
-        let normal = EditorStyle(theme: .macOS, isDark: false)
-        #expect(normal.body.pointSize == 15 && normal.heading(level: 1).pointSize == 26 && normal.heading(level: 3).pointSize == 17)
-        #expect(NSFontManager.shared.weight(of: normal.heading(level: 1)) > NSFontManager.shared.weight(of: normal.heading(level: 3)))
-        #expect(EditorStyle(theme: .github, isDark: false).heading(level: 2).pointSize == 24)
-    }
-
-    @Test func htmlElementsAreStyledAndAligned() {
-        let text = storage("<b>x</b> <i>y</i> <a href=\"u\">z</a> <!-- c --> \\*e\n<div align=\"center\">w</div>\n<kbd>K1</kbd> <mark>M1</mark> <sup>S1</sup> <h2>T1</h2>")
-        func at(_ needle: String) -> Int { (text.string as NSString).range(of: needle).location }
-        #expect(font(text, at("x")).fontDescriptor.symbolicTraits.contains(.bold))
-        #expect(font(text, at("y")).fontDescriptor.symbolicTraits.contains(.italic))
-        #expect(color(text, at("z")) == style.accent && text.attribute(.link, at: at("z"), effectiveRange: nil) as? String == "u")
-        #expect(color(text, at("<b>")) == style.muted && color(text, at("<!--")) == style.muted && color(text, at("\\*")) == style.muted)
-        #expect(paragraph(text, at("w"))?.alignment == .center && paragraph(text, at("x"))?.alignment != .center)
-        #expect(font(text, at("K1")).isFixedPitch && text.attribute(.backgroundColor, at: at("K1"), effectiveRange: nil) != nil)
-        #expect(text.attribute(.backgroundColor, at: at("M1"), effectiveRange: nil) != nil && text.attribute(.backgroundColor, at: at("<mark>"), effectiveRange: nil) == nil)
-        #expect(font(text, at("S1")).pointSize == 11 && text.attribute(.baselineOffset, at: at("S1"), effectiveRange: nil) as? CGFloat == 5)
-        #expect(font(text, at("T1")).pointSize == 24)
-    }
-
-    @Test func layoutManagerDrawsTaskBoxesOnlyWhileHidden() {
-        let view = editor("- [ ] a\n- [x] b\nend", presentation: .inline, caret: 18, height: 100)
-        let layoutManager = view.layoutManager as! InlineLayoutManager
-        layoutManager.lineColor = .blue
-        layoutManager.accent = .green
-        func render() -> NSBitmapImageRep {
-            layoutManager.ensureLayout(for: view.textContainer!)
-            return bitmap(width: 400, height: 100) { _ in
-                layoutManager.drawBackground(forGlyphRange: layoutManager.glyphRange(for: view.textContainer!), at: view.textContainerOrigin)
-            }
-        }
-        /// The middle of a line's fragment, found from its line break (hidden glyphs at a line start sit on the previous fragment).
-        func mid(_ line: Int) -> Int {
-            let newline = NSMaxRange(view.lineIndex.range(ofLine: line))
-            let glyph = layoutManager.glyphIndexForCharacter(at: min(newline, (view.string as NSString).length - 1))
-            return Int(layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).midY + view.textContainerOrigin.y)
-        }
-        let left = Int(view.textContainerOrigin.x)
-        func columns(_ rep: NSBitmapImageRep, y: Int, _ test: (NSColor) -> Bool) -> [Int] {
-            (0..<80).filter { x in rep.colorAt(x: left + x, y: y).map(test) ?? false }
-        }
-        let blue: (NSColor) -> Bool = { $0.blueComponent > 0.6 && $0.redComponent < 0.6 }
-        let green: (NSColor) -> Bool = { $0.greenComponent > 0.9 && $0.redComponent < 0.1 }
-        let hidden = render()
-        // Line 0: the outline's two sides; line 1: a filled square about 14 pt wide, after the bullet.
-        let sides = columns(hidden, y: mid(0), blue)
-        #expect(sides.count >= 2 && (sides.last ?? 0) - (sides.first ?? 0) > 10, "\(sides)")
-        // The white check mark cuts through the green at mid height, so the run is measured by its ends.
-        let filled = columns(hidden, y: mid(1), green)
-        #expect(filled.count >= 4 && (filled.last ?? 0) - (filled.first ?? 0) >= 9 && (filled.first ?? 0) > 5, "\(filled)")
-        #expect(columns(hidden, y: mid(0), green).isEmpty)
-        view.setSelectedRange(NSRange(location: 6, length: 0))
-        let revealed = render()
-        #expect(columns(revealed, y: mid(0), blue).isEmpty)
-        let still = columns(revealed, y: mid(1), green)
-        #expect(still.count >= 4 && (still.last ?? 0) - (still.first ?? 0) >= 9, "\(still)")
-    }
-
-    @Test func layoutManagerPaintsDecorationsBehindTheRightLines() {
-        // Lines end at 5, 9, 14, 18, 22, 26 (their line breaks) and 31 (the last character).
-        let storage = storage("plain\n```\ncode\n```\n> q\n---\nafter")
-        let (layoutManager, container) = layOut(storage, width: 200) {
-            $0.codeBackground = .red
-            $0.lineColor = .blue
-        }
-        let rep = background(of: layoutManager, in: container, width: 200, height: 200)
-        let ends = [5, 9, 14, 18, 22, 26, 31]
-        func pixel(_ x: CGFloat, _ line: Int, _ fraction: CGFloat = 0.5) -> NSColor? {
-            let rect = layoutManager.lineFragmentRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: ends[line]), effectiveRange: nil)
-            return rep.colorAt(x: Int(x), y: Int(rect.minY + rect.height * fraction))
-        }
-        func isRed(_ color: NSColor?) -> Bool { color.map { $0.redComponent > 0.9 && $0.greenComponent < 0.1 } ?? false }
-        func isBlue(_ color: NSColor?) -> Bool { color.map { $0.blueComponent > 0.9 && $0.redComponent < 0.1 } ?? false }
-        #expect(!isRed(pixel(100, 0)) && isRed(pixel(100, 1)) && isRed(pixel(100, 2)) && isRed(pixel(100, 3)) && !isRed(pixel(100, 4)))
-        #expect(!isRed(pixel(0.5, 1, 0.05)) && isRed(pixel(0.5, 2, 0.05)))
-        #expect(isBlue(pixel(3, 4)) && !isBlue(pixel(30, 4)))
-        #expect(isBlue(pixel(100, 5)) && !isBlue(pixel(100, 5, 0.2)))
-        #expect(!isRed(pixel(100, 6)) && !isBlue(pixel(100, 6)))
+    /// `<sup>` and `<sub>` as WebKit sets them: the font at its size over 1.2, a third of the text's
+    /// size and a pixel up or a fifth and a pixel down, and the room their own line box takes.
+    @Test func raisedAndLoweredTextTakesItsRoom() {
+        // "H<sub>2</sub>O x<sup>2</sup>": the lowered 2 at 6, the raised one at 21.
+        let text = storage("H<sub>2</sub>O x<sup>2</sup>")
+        #expect(abs(font(text, 6).pointSize - 16 / 1.2) < 0.001 && abs(font(text, 21).pointSize - 16 / 1.2) < 0.001)
+        #expect(abs((number(text, .baselineOffset, 6) ?? 0) + (16.0 / 5 + 1)) < 0.001 && abs((number(text, .baselineOffset, 21) ?? 0) - (16.0 / 3 + 1)) < 0.001)
+        let raised = text.attribute(.lineReach, at: 21, effectiveRange: nil) as? LineReach
+        let lowered = text.attribute(.lineReach, at: 6, effectiveRange: nil) as? LineReach
+        let body = line(text, 0)!
+        #expect((raised?.above ?? 0) > body.baseline && (lowered?.below ?? 0) > body.height - body.baseline && text.attribute(.lineReach, at: 0, effectiveRange: nil) == nil)
     }
 }

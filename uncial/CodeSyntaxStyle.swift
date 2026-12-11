@@ -9,7 +9,9 @@ enum CodeSyntaxStyle {
     /// Longer blocks stay in the code color: this runs on every edit.
     static let blockLimit = 30_000
 
-    static func apply(_ tokens: [MarkdownHighlighter.Token], to storage: NSTextStorage, style: EditorStyle) {
+    /// `foreground` is the color of code no token colors: the editor's own text color, or in Live
+    /// Preview the page's.
+    static func apply(_ tokens: [MarkdownHighlighter.Token], to storage: NSTextStorage, style: EditorStyle, foreground: NSColor? = nil) {
         let text = storage.string as NSString
         var language: String?
         var lines: [NSRange] = []
@@ -21,7 +23,7 @@ enum CodeSyntaxStyle {
             guard let language, !lines.isEmpty, CodeHighlighter.supports(language) else { return }
             let content = NSRange(location: lines[0].location, length: NSMaxRange(lines[lines.count - 1]) - lines[0].location)
             guard content.length <= blockLimit, NSMaxRange(content) <= text.length else { return }
-            color(lines, of: text, language: language, in: storage, style: style)
+            color(lines, of: text, language: language, in: storage, style: style, foreground: foreground ?? style.foreground)
         }
         for token in tokens {
             switch token.kind {
@@ -44,7 +46,7 @@ enum CodeSyntaxStyle {
 
     /// The tokens come from the lines joined with `\n` and never cross a line, so each one maps
     /// back through the line it starts in, whatever line breaks the text itself uses.
-    private static func color(_ lines: [NSRange], of text: NSString, language: String, in storage: NSTextStorage, style: EditorStyle) {
+    private static func color(_ lines: [NSRange], of text: NSString, language: String, in storage: NSTextStorage, style: EditorStyle, foreground: NSColor) {
         let code = lines.map { text.substring(with: $0) }.joined(separator: "\n")
         var starts: [(code: Int, text: Int)] = []
         var offset = 0
@@ -53,7 +55,7 @@ enum CodeSyntaxStyle {
             offset += line.length + 1
         }
         let content = NSRange(location: lines[0].location, length: NSMaxRange(lines[lines.count - 1]) - lines[0].location)
-        storage.addAttribute(.foregroundColor, value: style.foreground, range: content)
+        storage.addAttribute(.foregroundColor, value: foreground, range: content)
         for token in CodeHighlighter.tokens(in: code, language: language) {
             var low = 0
             var high = starts.count - 1

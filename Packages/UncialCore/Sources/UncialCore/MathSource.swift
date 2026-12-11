@@ -124,6 +124,26 @@ struct MathSource {
         return output
     }
 
+    /// `text`, plain text read from cmark's tree of `masked` with its line breaks as spaces, with every
+    /// placeholder turned back into its formula as written, dollars included, on one line: for a reader
+    /// of text rather than HTML, such as the outline's headings.
+    func restore(inText text: String) -> String {
+        guard !formulas.isEmpty else { return text }
+        let name = NSRegularExpression.escapedPattern(for: token)
+        let placeholder = try! NSRegularExpression(pattern: "\(name)(\\d+)z(?:\\s+\(name)cz)*")
+        let source = text as NSString
+        var output = ""
+        var cursor = 0
+        for match in placeholder.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            guard let number = Int(source.substring(with: match.range(at: 1))), number < formulas.count else { continue }
+            output += source.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            output += formulas[number].math.split(whereSeparator: \.isNewline).joined(separator: " ")
+            cursor = NSMaxRange(match.range)
+        }
+        output += source.substring(from: cursor)
+        return output
+    }
+
     private static let protected = try! NSRegularExpression(pattern: #"<pre\b[^>]*>[\s\S]*?</pre>|<code\b[^>]*>[\s\S]*?</code>"#)
 
     /// A `$$` block from `open` in `text` (line `line` of `lines`): its closing `$$` on the same line,

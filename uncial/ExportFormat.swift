@@ -10,8 +10,8 @@ enum ExportFormat: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .pdf: "PDF"
-        case .html: "HTML"
+        case .pdf: String(localized: "PDF")
+        case .html: String(localized: "HTML")
         }
     }
 

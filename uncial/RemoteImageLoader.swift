@@ -93,17 +93,15 @@ nonisolated final class RemoteImageLoader: NSObject, URLSessionDataDelegate, @un
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    /// The size in points of a picture of that many pixels with those ImageIO properties: the pixels at
-    /// the file's resolution (72 to the inch when it names none), width and height swapped for a picture
-    /// that is stored lying on its side.
+    /// The size a picture of that many pixels is laid out at: a point per pixel, as the page has it
+    /// (WebKit takes an image's pixels for CSS pixels whatever resolution the file names, so a Retina
+    /// screenshot is as large in Live Preview as in the rendered page), width and height swapped for a
+    /// picture that is stored lying on its side.
     static func size(pixelWidth: Int, pixelHeight: Int, properties: [CFString: Any]) -> NSSize {
-        let dpiWidth = (properties[kCGImagePropertyDPIWidth] as? Double).flatMap { $0 > 0 ? $0 : nil } ?? 72
-        let dpiHeight = (properties[kCGImagePropertyDPIHeight] as? Double).flatMap { $0 > 0 ? $0 : nil } ?? 72
-        let size = NSSize(width: Double(pixelWidth) * 72 / dpiWidth, height: Double(pixelHeight) * 72 / dpiHeight)
         // Orientations 5 to 8 swap width and height.
         if let orientation = properties[kCGImagePropertyOrientation] as? Int, (5...8).contains(orientation) {
-            return NSSize(width: size.height, height: size.width)
+            return NSSize(width: pixelHeight, height: pixelWidth)
         }
-        return size
+        return NSSize(width: pixelWidth, height: pixelHeight)
     }
 }

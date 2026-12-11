@@ -11,8 +11,8 @@ final class ExportPanel: NSObject {
     init(format: ExportFormat, documentName: String, directory: URL?) {
         self.format = format
         super.init()
-        panel.title = "Export"
-        panel.prompt = "Export"
+        panel.title = String(localized: "Export")
+        panel.prompt = String(localized: "Export")
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
         if let directory {

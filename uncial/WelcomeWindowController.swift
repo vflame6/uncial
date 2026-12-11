@@ -10,7 +10,7 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
 
     init() {
         let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "Welcome to Uncial"
+        window.title = String(localized: "Welcome to Uncial")
         window.isReleasedWhenClosed = false
         super.init(window: window)
         shouldCascadeWindows = false
@@ -33,7 +33,8 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
         }
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        // The unit tests' host stays in the background (`TestHost`).
+        if !TestHost.isHeadless { NSApp.activate(ignoringOtherApps: true) }
     }
 
     func windowWillClose(_ notification: Notification) {

@@ -121,7 +121,20 @@ nonisolated enum MarkdownHighlighter {
     private static let referenceLink = regex(#"(!?)\[([^\[\]\n]+)\](?:\[([^\[\]\n]*)\])?"#)
     private static let mathFence = regex(#"^\s{0,3}\$\$\s*$"#)
 
+    /// A line of the text as the page lays it out: its characters without the line break, what cmark
+    /// makes of it (`MarkdownLines`), and whether it is front matter, which the page takes off first.
+    struct SourceLine: Equatable {
+        let range: NSRange
+        let layout: MarkdownLines.Line
+        let isFrontMatter: Bool
+    }
+
     static func tokens(in text: String) -> [Token] {
+        read(text).tokens
+    }
+
+    /// The tokens of `text` and, line by line, the blocks the page makes of it.
+    static func read(_ text: String) -> (tokens: [Token], lines: [SourceLine]) {
         let source = text as NSString
         let lines = lineRanges(of: source)
         var tokens: [Token] = []
@@ -134,6 +147,19 @@ nonisolated enum MarkdownHighlighter {
         let blocks = MarkdownBlocks(bodyStart > 0 ? FrontMatter.split(text).body : text)
         let definitions = References(blocks, bodyStart: bodyStart)
         let cmarkLines = cmarkLineNumbers(of: lines, in: source)
+        let layout = MarkdownLines(bodyStart > 0 ? FrontMatter.split(text).body : text)
+        let sourceLines = lines.indices.map { index in
+            let isFrontMatter = cmarkLines[index] < bodyStart
+            var line = isFrontMatter ? MarkdownLines.Line() : layout[cmarkLines[index] - bodyStart]
+            // The block the page makes of the front matter has a block's 16 px under it, which meet
+            // the margin above the text's first block (24 px above a heading).
+            if isFrontMatter, index + 1 < lines.count, cmarkLines[index + 1] >= bodyStart {
+                var margins = layout.marginsBefore
+                margins.block = true
+                line.marginsAfter = margins
+            }
+            return SourceLine(range: lines[index], layout: line, isFrontMatter: isFrontMatter)
+        }
 
         while index < lines.count {
             let current = index
@@ -261,7 +287,7 @@ nonisolated enum MarkdownHighlighter {
             }
             tokens += inlineTokens(in: line, offset: lineStart, from: 0, definitions: definitions)
         }
-        return tokens
+        return (tokens, sourceLines)
     }
 
     /// The blocks Markdown takes literally, one range per block from its first line to the end of its
@@ -352,7 +378,7 @@ nonisolated enum MarkdownHighlighter {
     }
 
     /// A label as cmark matches it: case-folded (`ẞ` is `SS`), inner whitespace collapsed.
-    private static func normalized(label: String) -> String {
+    static func normalized(label: String) -> String {
         label.folding(options: .caseInsensitive, locale: nil).split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
@@ -521,6 +547,13 @@ nonisolated enum MarkdownHighlighter {
             }
             tokens += htmlTokens(for: tags, in: scratch, offset: offset, mask: mask)
         }
+        // GFM's extended autolinks: a bare `https://…`, `www.…` or address is a link on the page. After
+        // the atoms (none inside a code span, a tag or `<…>`) and never inside a link's own text or tail.
+        if hasBareLinkStart(units) {
+            for link in bareLinks(in: scratch, source: line as NSString, region: region) {
+                tokens.append(Token(range: shifted(link.range), kind: .autolink(destination: link.destination), markers: []))
+            }
+        }
         // Inline links and images, read the way CommonMark reads them (`inlineLink`): images first, so a
         // badge (a link around an image) keeps both. Only the markers are masked; the text still parses.
         for isImage in hasBracket ? [true, false] : [] {
@@ -611,6 +644,104 @@ nonisolated enum MarkdownHighlighter {
             tokens.append(Token(range: shifted(match.range), kind: .strikethrough, markers: edges(match.range, open: 2, close: 2)))
         }
         return tokens.sorted { $0.range.location < $1.range.location }
+    }
+
+    private static func hasBareLinkStart(_ units: String.UTF16View) -> Bool {
+        units.contains(0x3A) || units.contains(0x40) || units.contains(0x2E) // ":", "@", "."
+    }
+
+    private static let bareURL = regex(#"(?<![A-Za-z0-9_/:@.-])(?:https?://|ftp://|www\.)[^\s<]+"#)
+    private static let bareEmail = regex(#"(?<![A-Za-z0-9._+/:-])[A-Za-z0-9._+-]+@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+"#)
+    private static let entitySuffix = regex(#"&[A-Za-z0-9]+;$"#)
+
+    /// GFM's extended autolinks in `scratch` (the line with code, tags and `<…>` autolinks masked):
+    /// `http://`, `https://`, `ftp://` and `www.` links with a valid domain, cut where GFM cuts them
+    /// (trailing `?!.,:*_~`, an unbalanced `)`, an entity-like `&…;`), and bare email addresses. None
+    /// inside an inline link's text or tail, which belong to that link.
+    private static func bareLinks(in scratch: NSString, source: NSString, region: NSRange) -> [(range: NSRange, destination: String)] {
+        var links: [(range: NSRange, destination: String)] = []
+        let text = scratch as String
+        func isInsideLink(_ range: NSRange) -> Bool {
+            // In a link's tail: `](` before it on the line without its `)`.
+            var depth = 0
+            var index = range.location - 1
+            while index >= region.location {
+                let unit = scratch.character(at: index)
+                if unit == 0x29 { depth += 1 } // ")"
+                if unit == 0x28 { // "("
+                    if depth == 0, index > 0, scratch.character(at: index - 1) == 0x5D { return true } // "]("
+                    depth = max(0, depth - 1)
+                }
+                index -= 1
+            }
+            // In a link's text: an open `[` before it whose `]` is followed by `(` or `[`.
+            var brackets = 0
+            index = range.location - 1
+            while index >= region.location {
+                let unit = scratch.character(at: index)
+                if unit == 0x5D { brackets += 1 }
+                if unit == 0x5B {
+                    if brackets == 0 { break }
+                    brackets -= 1
+                }
+                index -= 1
+            }
+            guard index >= region.location else { return false }
+            var close = NSMaxRange(range)
+            brackets = 0
+            while close < NSMaxRange(region) {
+                let unit = scratch.character(at: close)
+                if unit == 0x5B { brackets += 1 }
+                if unit == 0x5D {
+                    if brackets == 0 {
+                        return close + 1 < NSMaxRange(region) && [0x28, 0x5B].contains(scratch.character(at: close + 1))
+                    }
+                    brackets -= 1
+                }
+                close += 1
+            }
+            return false
+        }
+        for match in bareURL.matches(in: text, range: region) {
+            var range = match.range
+            // The link ends before `<`; then GFM trims what a sentence leaves behind it.
+            var changed = true
+            while changed, range.length > 0 {
+                changed = false
+                let last = scratch.character(at: NSMaxRange(range) - 1)
+                if [0x3F, 0x21, 0x2E, 0x2C, 0x3A, 0x2A, 0x5F, 0x7E, 0x27, 0x22].contains(last) { // ?!.,:*_~'"
+                    range.length -= 1
+                    changed = true
+                } else if last == 0x29 { // ")": only when the link's parentheses do not balance
+                    let body = scratch.substring(with: range)
+                    if body.filter({ $0 == ")" }).count > body.filter({ $0 == "(" }).count {
+                        range.length -= 1
+                        changed = true
+                    }
+                } else if last == 0x3B, let entity = entitySuffix.firstMatch(in: text, range: range) { // ";"
+                    range.length -= entity.range.length
+                    changed = true
+                }
+            }
+            let link = scratch.substring(with: range)
+            let isWWW = link.lowercased().hasPrefix("www.")
+            let host = (isWWW ? link : String(link[link.range(of: "://")!.upperBound...])).prefix { !"/?#".contains($0) }
+            // A valid domain: letters, digits, `-` and `_` in segments, a dot for `www.` links, no `_` in the last two segments.
+            let segments = host.split(separator: ".", omittingEmptySubsequences: false)
+            guard range.length > (isWWW ? 4 : 0), !host.isEmpty, segments.allSatisfy({ !$0.isEmpty || segments.count == 1 }),
+                  !isWWW || segments.count >= 2, !segments.suffix(2).contains(where: { $0.contains("_") }), !isInsideLink(range) else { continue }
+            links.append((range, isWWW ? "http://" + link : link))
+        }
+        for match in bareEmail.matches(in: text, range: region) {
+            var range = match.range
+            // An address does not end in `-` or `_`, and a trailing dot is the sentence's.
+            while range.length > 0, scratch.character(at: NSMaxRange(range) - 1) == 0x2E { range.length -= 1 }
+            guard range.length > 0, ![0x2D, 0x5F].contains(scratch.character(at: NSMaxRange(range) - 1)),
+                  scratch.substring(with: range).contains("@"), scratch.substring(with: range).split(separator: "@").last?.contains(".") == true,
+                  !links.contains(where: { NSIntersectionRange($0.range, range).length > 0 }), !isInsideLink(range) else { continue }
+            links.append((range, "mailto:" + scratch.substring(with: range)))
+        }
+        return links
     }
 
     /// Whether the delimiter run at `run` can open emphasis: left-flanking, and a `_` run not also

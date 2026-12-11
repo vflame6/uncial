@@ -4,7 +4,7 @@ import AppKit
 ///
 /// SwiftUI updates its menu bar items each time a menu opens, and when the system reads the menus by
 /// itself. On macOS 27.2 that update shows `DocumentGroup(viewing:)`'s disabled stock New again next to
-/// File ▸ New…, and, because the app replaces the `.saveItem` group, puts an item with no title (it reads
+/// File ▸ New, and, because the app replaces the `.saveItem` group, puts an item with no title (it reads
 /// “NSMenuItem”), action or submenu where AppKit's Open Recent was. Neither can be declared away: no
 /// command group placement holds Open… and Open Recent on 27.2, and earlier systems keep them in `.newItem`
 /// with New. So the repair runs after every change to a menu, synchronously, inside SwiftUI's update: it

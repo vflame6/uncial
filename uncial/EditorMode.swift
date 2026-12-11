@@ -1,3 +1,5 @@
+import Foundation
+
 /// How the source editor shows Markdown: as plain source, or rendered in place with the syntax
 /// of the caret's line revealed. A plain value, so nonisolated: its `==` works off the main actor too.
 nonisolated enum EditorPresentation: Equatable {
@@ -21,19 +23,19 @@ enum EditorMode: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .readOnly: "Read Only"
-        case .livePreview: "Live Preview"
-        case .split: "Split View"
-        case .rawEditor: "Raw Editor"
+        case .readOnly: String(localized: "Read Only")
+        case .livePreview: String(localized: "Live Preview")
+        case .split: String(localized: "Split View")
+        case .rawEditor: String(localized: "Raw Editor")
         }
     }
 
     var summary: String {
         switch self {
-        case .readOnly: "Rendered document only."
-        case .livePreview: "Markdown rendered in place; the line with the cursor shows its source."
-        case .split: "Markdown source beside the rendered document, updating as you type."
-        case .rawEditor: "Markdown source only."
+        case .readOnly: String(localized: "Rendered document only.")
+        case .livePreview: String(localized: "Markdown rendered in place; the line with the cursor shows its source.")
+        case .split: String(localized: "Markdown source beside the rendered document, updating as you type.")
+        case .rawEditor: String(localized: "Markdown source only.")
         }
     }
 

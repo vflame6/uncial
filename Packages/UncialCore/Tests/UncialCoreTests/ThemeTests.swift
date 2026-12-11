@@ -126,6 +126,81 @@ import Testing
         #expect(type.boldTopHeadings == css.contains("h1, h2 { font-weight: 700; }"))
     }
 
+    /// Live Preview lays text out by the page's own measures: the content width and corner radius a
+    /// theme's variables set, and what its block of rules changes on the base sheet (the macOS theme's
+    /// tighter headings, the room above its h2, its hairline rule, quote border and code border, its
+    /// heavier line under a table's header, its antialiased text; Solarized's colored `strong`).
+    @Test(arguments: Theme.allCases)
+    func pageMeasuresMatchTheStylesheets(_ theme: Theme) throws {
+        let css = Stylesheet.css(for: theme)
+        let type = theme.typography
+        #expect(css.contains("--content-width: \(Int(type.contentWidth))px;"))
+        #expect(css.contains("--radius: \(Int(type.radius))px;"))
+        for (level, tracking) in type.headingTracking.enumerated() {
+            let rule = "h\(level + 1) { letter-spacing: \(tracking)em;"
+            #expect(css.contains(rule) == (tracking != 0), "h\(level + 1): \(tracking)")
+        }
+        #expect(css.contains("h2 { letter-spacing: -0.015em; margin-top: \(Int(type.secondHeadingMarginTop))px; }") == (type.secondHeadingMarginTop != PageTypography.headingMarginTop))
+        #expect(css.contains("hr { height: \(Int(type.ruleHeight))px; }") == (type.ruleHeight != type.bodySize * 0.25))
+        #expect(css.contains("blockquote { border-left-width: \(Int(type.quoteBorderWidth))px; }") == (type.quoteBorderWidth != type.bodySize * 0.25))
+        #expect(css.contains("pre { border: 1px solid var(--border-muted); }") == type.bordersCodeBlocks)
+        #expect(css.contains("th { border-bottom-width: \(Int(type.headerRowBorderWidth))px; }") == (type.headerRowBorderWidth != 1))
+        #expect(css.contains("strong { color: var(--heading); }") == type.strongTakesHeadingColor)
+        #expect(css.contains("-webkit-font-smoothing: antialiased;") == type.isAntialiased)
+    }
+
+    /// The base sheet's own measures, the same for every theme.
+    @Test func baseMeasuresMatchTheBaseSheet() {
+        let css = Stylesheet.base
+        #expect(css.contains(".markdown-body { max-width: var(--content-width); margin: 0 auto; padding: \(Int(PageTypography.pagePaddingTop))px \(Int(PageTypography.pagePadding))px \(Int(PageTypography.pagePaddingBottom))px;"))
+        #expect(css.contains("@media (max-width: \(Int(PageTypography.narrowWidth))px) { .markdown-body { padding: \(Int(PageTypography.narrowPadding))px; } }"))
+        #expect(css.contains("h1, h2, h3, h4, h5, h6 { margin-top: \(Int(PageTypography.headingMarginTop))px; margin-bottom: \(Int(PageTypography.blockMargin))px;"))
+        #expect(css.contains("line-height: \(PageTypography.headingLineHeight); color: var(--heading); }"))
+        #expect(css.contains("h1 { font-size: var(--h1-size); padding-bottom: .3em;") && PageTypography.headingDividerPadding == 0.3)
+        #expect(css.contains("p, blockquote, ul, ol, dl, table, pre, details { margin-top: 0; margin-bottom: \(Int(PageTypography.blockMargin))px; }"))
+        #expect(css.contains("code { padding: .2em .4em;") && PageTypography.codePaddingVertical == 0.2 && PageTypography.codePaddingHorizontal == 0.4)
+        #expect(css.contains("font-size: 85%;") && PageTypography.codeScale == 0.85)
+        #expect(css.contains("pre { padding: \(Int(PageTypography.codeBlockPadding))px; overflow: auto; font-size: 85%; line-height: \(PageTypography.codeLineHeight);"))
+        #expect(css.contains("blockquote { margin: 0 0 16px; padding: 0 1em;") && PageTypography.quotePadding == 1)
+        #expect(css.contains(".callout { --callout-color: var(--callout-note); margin: 0 0 16px; padding: \(Int(PageTypography.calloutPaddingVertical))px \(Int(PageTypography.calloutPaddingHorizontal))px;"))
+        #expect(css.contains(".callout-title { display: flex; align-items: center; gap: \(Int(PageTypography.calloutTitleGap))px;"))
+        #expect(css.contains(".callout-content { margin-top: \(Int(PageTypography.calloutContentMargin))px; }"))
+        #expect(css.contains("ul, ol { padding-left: 2em; }") && PageTypography.listIndent == 2)
+        #expect(css.contains("li + li { margin-top: .25em; }") && PageTypography.listItemGap == 0.25)
+        #expect(css.contains("th, td { padding: \(Int(PageTypography.cellPaddingVertical))px \(Int(PageTypography.cellPaddingHorizontal))px;"))
+        #expect(css.contains("hr { height: .25em; padding: 0; margin: \(Int(PageTypography.ruleMargin))px 0;"))
+        #expect(css.contains("html.line-numbers .markdown-body { position: relative; padding-left: 4.5em; }") && PageTypography.lineNumberGutter == 4.5)
+        #expect(css.contains("position: absolute; left: 0; width: 3.5em; text-align: right;") && PageTypography.lineNumberWidth == 3.5)
+        #expect(css.contains("sup.footnote-ref { font-size: 75%; }") && PageTypography.footnoteReferenceScale == 0.75)
+        #expect(css.contains("section.footnotes { margin-top: \(Int(PageTypography.footnotesMarginTop))px; padding-top: \(Int(PageTypography.footnotesPaddingTop))px; font-size: 85%;")
+                && PageTypography.footnoteScale == 0.85)
+        #expect(css.contains("li > p { margin-top: \(Int(PageTypography.blockMargin))px; }"))
+        #expect(css.contains("details.front-matter { color: var(--muted); font-size: 85%; }") && PageTypography.frontMatterScale == 0.85)
+    }
+
+    /// The colors Live Preview paints itself are the sheet's: a theme's page palette is its `--heading`,
+    /// `--border`, `--border-muted`, `--code-bg`, `--row-alt` and `--quote-border`, light and dark. The
+    /// macOS theme has none: it paints with the system colors its sheet names.
+    @Test(arguments: Theme.allCases)
+    func pagePalettesMatchTheStylesheets(_ theme: Theme) {
+        guard let palette = theme.pagePalette else {
+            #expect(theme == .macOS)
+            return
+        }
+        let css = Stylesheet.css(for: theme)
+        for colors in [palette.light, palette.dark] {
+            for (property, color) in [("heading", colors.heading), ("border", colors.border), ("border-muted", colors.borderMuted), ("code-bg", colors.codeBackground),
+                                      ("row-alt", colors.rowAlt), ("quote-border", colors.quoteBorder)] {
+                let declaration = String(format: "--%@: #%06x", property, color)
+                #expect(css.contains(declaration), "misses \(declaration)")
+            }
+            if let code = colors.codeForeground {
+                #expect(css.contains(String(format: "--code-fg: #%06x", code)))
+            }
+        }
+        #expect(css.contains("--code-fg: currentColor") == (palette.light.codeForeground == nil))
+    }
+
     /// Paper gets the page at full width with its backgrounds, code wrapped instead of clipped, and the
     /// blocks WebKit keeps whole, `.print-keep` among them (a heading and the block after it, `PDFExporter`).
     @Test(arguments: Theme.allCases, PageAppearance.allCases)
@@ -136,6 +211,35 @@ import Testing
         #expect(css.contains("print-color-adjust: exact;"))
         #expect(css.contains("pre, table, figure, img, .callout, p.math, .print-keep { break-inside: avoid; }"))
         #expect(css.contains("pre, pre code { white-space: pre-wrap; overflow-wrap: anywhere; }"))
+    }
+
+    /// The user's stylesheet comes after the theme's rules, so it wins over them, and a blank one adds
+    /// nothing. Under a fixed appearance its own light and dark blocks are applied or dropped like the
+    /// theme's, however they are spaced; and it cannot end the page's `<style>` element.
+    @Test(arguments: Theme.allCases)
+    func customCSSComesLastAndFollowsAFixedAppearance(_ theme: Theme) {
+        let custom = """
+        body { color: red; }
+        @media (prefers-color-scheme:dark){ body { color: pink; } }
+        @media ( prefers-color-scheme : light ) { body { color: teal; } }
+        .x::after { content: "</style><script>alert(1)</script>"; } .y::after { content: "</STYLE >"; }
+        """
+        let themed = Stylesheet.css(for: theme)
+        let css = Stylesheet.css(for: theme, custom: custom)
+        #expect(css.hasPrefix(themed + "\n") && css.contains("body { color: red; }") && css.contains("color: pink") && css.contains("color: teal"))
+        #expect(!css.lowercased().contains("</style") && css.contains(#"content: "<\/style><script>alert(1)</script>";"#))
+        let light = Stylesheet.css(for: theme, appearance: .light, custom: custom)
+        #expect(light.contains("body { color: red; }") && light.contains("body { color: teal; }") && !light.contains("pink") && !light.contains("prefers-color-scheme"))
+        let dark = Stylesheet.css(for: theme, appearance: .dark, custom: custom)
+        #expect(dark.contains("body { color: red; }") && dark.contains("body { color: pink; }") && !dark.contains("teal") && !dark.contains("prefers-color-scheme"))
+        #expect(Stylesheet.css(for: theme, custom: " \n\t") == themed)
+    }
+
+    /// In a page for other browsers a system color the user's stylesheet names becomes a variable too.
+    @Test func customCSSSystemColorsBecomeVariables() {
+        let colors = SystemColors(light: ["red": "#ff0000"], dark: ["red": "#ff4444"])
+        let css = Stylesheet.css(for: .github, systemColors: colors, custom: "a { color: -apple-system-red; }")
+        #expect(css.contains("a { color: var(--system-red); }") && css.contains("--system-red: #ff0000;") && css.contains("--system-red: #ff4444;"))
     }
 
     /// A page shown outside WebKit (an exported HTML file) cannot use WebKit's system colors: each becomes

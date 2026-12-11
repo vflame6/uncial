@@ -1,18 +1,45 @@
 #!/bin/sh
-# uncial: opens Markdown files in Uncial from a shell.
+# uncial: opens Markdown files in Uncial from a shell, waits for them, and exports them.
 #
-#   uncial               opens Uncial
-#   uncial FILE...       opens each file; a missing file with a Markdown name is created empty first
+#   uncial                          opens Uncial
+#   uncial FILE...                  opens each file; a missing file with a Markdown name is created empty first
+#   uncial -                        opens what it reads from standard input, as a temporary note
+#   uncial --wait FILE...           returns once the files' windows are closed (EDITOR, git's core.editor)
+#   uncial --mode MODE FILE...      opens in a mode: read, live, split or raw
+#   uncial --line N FILE...         opens at line N
+#   uncial --export FORMAT FILE...  writes each file as pdf or html, next to it or to --output, without a window
 #
 # This script lives in Uncial.app/Contents/Resources and opens the app it lives in, also when it runs
 # through a symbolic link (Homebrew's, or the one Settings > General > Command Line makes).
-# UNCIAL_OPEN replaces /usr/bin/open; the app's tests set it.
+#
+# --wait, --mode and --line reach the app as a request: a small file per FILE in a folder of the
+# user's temporary directory, written before the file is handed to open(1), and a notification after
+# it, for a file that is open already. The app removes a request when it takes it. For --wait it also
+# holds a FIFO open and writes "closed" to it when the window closes; if the app ends first, the FIFO
+# ends with nothing written, and so does the wait.
+#
+# The app's tests replace /usr/bin/open (UNCIAL_OPEN), the app's executable (UNCIAL_EXECUTABLE), the
+# folder of the requests and of notes read from standard input (UNCIAL_TEMP), the notification's name
+# (UNCIAL_NOTIFICATION), and the seconds Uncial has to take a request (UNCIAL_TIMEOUT).
 
-markdown_extensions="md markdown mdown mkd mkdn mkdown mdwn mdtxt mdtext"
+markdown_extensions="md markdown mdown mkd mkdn mkdown mdwn mdtxt mdtext mdx qmd rmd"
 
 usage() {
-    echo "usage: uncial [FILE ...]"
+    echo "usage: uncial [-w] [--mode read|live|split|raw] [--line N] [FILE ... | -]"
+    echo "       uncial --export pdf|html [-o OUTPUT] FILE ..."
     echo "Opens each FILE in Uncial, creating a missing Markdown file; with no FILE, opens Uncial."
+    echo "  -                 open what standard input holds, as a temporary note"
+    echo "  -w, --wait        return when the files' windows are closed (for EDITOR and git)"
+    echo "  --mode MODE       open in Read Only (read), Live Preview (live), Split View (split) or Raw Editor (raw)"
+    echo "  --line N          open at line N"
+    echo "  --export FORMAT   write each FILE as pdf or html next to it, without opening a window"
+    echo "  -o, --output OUT  the file --export writes, for a single FILE"
+}
+
+bad_usage() {
+    echo "uncial: $1" >&2
+    usage >&2
+    exit 2
 }
 
 self=$(/bin/realpath "$0") || exit 1
@@ -22,9 +49,46 @@ if [ "$app" = "$self" ] || [ ! -d "$app/Contents" ]; then
     exit 1
 fi
 open_command=${UNCIAL_OPEN:-/usr/bin/open}
+newline='
+'
 
-status=0
+wait_for_close=0
+mode=
+line=
+export_format=
+output=
+
+set_option() {
+    case $1 in
+        --mode)
+            case $2 in
+                read | live | split | raw) mode=$2 ;;
+                *) bad_usage "--mode takes read, live, split or raw" ;;
+            esac
+            ;;
+        --line)
+            case $2 in
+                '' | *[!0-9]* | 0) bad_usage "--line takes a line number" ;;
+            esac
+            line=$2
+            ;;
+        --export)
+            case $2 in
+                pdf | html) export_format=$2 ;;
+                *) bad_usage "--export takes pdf or html" ;;
+            esac
+            ;;
+        -o | --output)
+            [ -n "$2" ] || bad_usage "--output takes a file name"
+            output=$2
+            ;;
+    esac
+}
+
+# First the options, wherever they stand; the files go to the end of the arguments as they are named.
+# A lone "-" among them is standard input; a file name that starts with a dash gets "./" in front.
 files=0
+standard_input=0
 options=1
 remaining=$#
 while [ "$remaining" -gt 0 ]; do
@@ -35,7 +99,26 @@ while [ "$remaining" -gt 0 ]; do
         case $argument in
             --) options=0; continue ;;
             -h | --help) usage; exit 0 ;;
-            -?*) echo "uncial: unknown option $argument" >&2; usage >&2; exit 2 ;;
+            -w | --wait) wait_for_close=1; continue ;;
+            --mode | --line | --export | -o | --output)
+                [ "$remaining" -gt 0 ] || bad_usage "$argument needs a value"
+                set_option "$argument" "$1"
+                shift
+                remaining=$((remaining - 1))
+                continue
+                ;;
+            --mode=* | --line=* | --export=* | --output=*)
+                set_option "${argument%%=*}" "${argument#*=}"
+                continue
+                ;;
+            -)
+                [ "$standard_input" = 0 ] || bad_usage "standard input can be read once"
+                standard_input=1
+                files=$((files + 1))
+                set -- "$@" -
+                continue
+                ;;
+            -?*) bad_usage "unknown option $argument" ;;
         esac
     fi
     files=$((files + 1))
@@ -43,6 +126,51 @@ while [ "$remaining" -gt 0 ]; do
     case $argument in
         -*) argument=./$argument ;;
     esac
+    set -- "$@" "$argument"
+done
+
+if [ -n "$export_format" ]; then
+    if [ "$wait_for_close" = 1 ] || [ -n "$mode" ] || [ -n "$line" ]; then
+        bad_usage "--export takes no --wait, --mode or --line"
+    fi
+    [ "$files" -gt 0 ] || bad_usage "--export needs a file"
+    if [ -n "$output" ]; then
+        [ "$files" -eq 1 ] || bad_usage "--output takes one file"
+    elif [ "$standard_input" = 1 ]; then
+        bad_usage "--export from standard input needs --output"
+    fi
+else
+    [ -z "$output" ] || bad_usage "--output goes with --export"
+    if [ "$files" -eq 0 ] && { [ "$wait_for_close" = 1 ] || [ -n "$mode" ] || [ -n "$line" ]; }; then
+        bad_usage "--wait, --mode and --line need a file"
+    fi
+fi
+
+# Requests and notes from standard input live in a folder only the user reads, which the system
+# empties by itself; getconf and not TMPDIR, so that the app, which asks confstr(3), finds the same one.
+temporary=${UNCIAL_TEMP:-$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)com.maksimradaev.uncial}
+
+needs_request=0
+if [ "$wait_for_close" = 1 ] || [ -n "$mode" ] || [ -n "$line" ]; then
+    needs_request=1
+fi
+
+# Then the files: each becomes an absolute path, and the ones accepted go to the end again.
+status=0
+remaining=$#
+while [ "$remaining" -gt 0 ]; do
+    argument=$1
+    shift
+    remaining=$((remaining - 1))
+    if [ "$argument" = - ]; then
+        /bin/mkdir -p -m 700 "$temporary" && folder=$(/usr/bin/mktemp -d "$temporary/stdin.XXXXXX") && /bin/cat > "$folder/stdin.md" || {
+            echo "uncial: cannot keep standard input in $temporary" >&2
+            status=1
+            continue
+        }
+        set -- "$@" "$folder/stdin.md"
+        continue
+    fi
     folder=$(CDPATH='' cd "$(dirname "$argument")" 2>/dev/null && pwd -P) || {
         echo "uncial: $(dirname "$argument"): No such directory" >&2
         status=1
@@ -55,6 +183,11 @@ while [ "$remaining" -gt 0 ]; do
         continue
     fi
     if [ ! -e "$path" ]; then
+        if [ -n "$export_format" ]; then
+            echo "uncial: $argument: No such file" >&2
+            status=1
+            continue
+        fi
         name=$(basename "$path")
         case $name in
             *.*) extension=$(printf '%s' "${name##*.}" | tr '[:upper:]' '[:lower:]') ;;
@@ -74,13 +207,135 @@ while [ "$remaining" -gt 0 ]; do
             continue
         fi
     fi
+    if [ "$needs_request" = 1 ]; then
+        case $path in
+            *"$newline"*)
+                echo "uncial: $argument: a name with a line break cannot take --wait, --mode or --line" >&2
+                status=1
+                continue
+                ;;
+        esac
+    fi
     # Each accepted file goes to the end of the arguments; the ones read are shifted off the front.
     set -- "$@" "$path"
 done
+
+if [ -n "$export_format" ]; then
+    [ $# -gt 0 ] || exit "$status"
+    executable=${UNCIAL_EXECUTABLE:-$app/Contents/MacOS/Uncial}
+    if [ -n "$output" ]; then
+        case $output in
+            /*) ;;
+            *) output=$(pwd -P)/$output ;;
+        esac
+        "$executable" --export "$export_format" --output "$output" -- "$@" || status=1
+    else
+        "$executable" --export "$export_format" -- "$@" || status=1
+    fi
+    exit "$status"
+fi
 
 if [ $# -eq 0 ]; then
     [ "$files" -eq 0 ] || exit "$status"
     exec "$open_command" -a "$app"
 fi
-"$open_command" -a "$app" "$@" || exit 1
+
+if [ "$needs_request" = 0 ]; then
+    "$open_command" -a "$app" "$@" || exit 1
+    exit "$status"
+fi
+
+requests=$temporary/requests
+/bin/mkdir -p -m 700 "$temporary" "$requests" || {
+    echo "uncial: cannot write to $requests" >&2
+    exit 1
+}
+id=$(/usr/bin/uuidgen) || exit 1
+fifo=$requests/$id.fifo
+closed=$requests/$id.closed
+reader=
+
+# What a wait leaves in the requests folder goes with it, however it ends.
+clean_up() {
+    exec 3>&-
+    [ -z "$reader" ] || kill "$reader" 2>/dev/null
+    number=0
+    while [ "$number" -lt "$count" ]; do
+        number=$((number + 1))
+        /bin/rm -f "$requests/$id-$number.request" "$requests/$id-$number.tmp"
+    done
+    /bin/rm -f "$fifo" "$closed"
+}
+
+count=0
+if [ "$wait_for_close" = 1 ]; then
+    trap 'clean_up; exit 130' INT
+    trap 'clean_up; exit 143' TERM HUP
+    /usr/bin/mkfifo -m 600 "$fifo" || {
+        echo "uncial: cannot write to $requests" >&2
+        exit 1
+    }
+    # This shell keeps the FIFO open both ways until Uncial has every request: the app opens it to write
+    # without waiting, which fails while nobody reads, and a reader alone would be over as soon as the
+    # first of several windows closed. The reader gets an end of its own that only reads, opened here
+    # so that it is there before the app can write.
+    exec 3<> "$fifo"
+    exec 4< "$fifo"
+    /bin/cat <&4 3>&- 4<&- > "$closed" &
+    reader=$!
+    exec 4<&-
+fi
+
+for path in "$@"; do
+    count=$((count + 1))
+    {
+        echo "version=1"
+        [ -z "$mode" ] || echo "mode=$mode"
+        [ -z "$line" ] || echo "line=$line"
+        [ "$wait_for_close" = 0 ] || echo "wait=$fifo"
+        printf 'file=%s\n' "$path"
+    } > "$requests/$id-$count.tmp" && /bin/mv "$requests/$id-$count.tmp" "$requests/$id-$count.request" || {
+        echo "uncial: cannot write to $requests" >&2
+        clean_up
+        exit 1
+    }
+done
+
+if ! "$open_command" -a "$app" "$@"; then
+    clean_up
+    exit 1
+fi
+# A window that appears looks for its request by itself; a file that is open already brings none.
+/usr/bin/notifyutil -p "${UNCIAL_NOTIFICATION:-com.maksimradaev.uncial.request}" > /dev/null 2>&1
+[ "$wait_for_close" = 1 ] || exit "$status"
+
+# Uncial takes a request, and removes its file, when the document's window is there.
+tenths=$((${UNCIAL_TIMEOUT:-60} * 10))
+while :; do
+    taken=1
+    number=0
+    while [ "$number" -lt "$count" ]; do
+        number=$((number + 1))
+        [ ! -e "$requests/$id-$number.request" ] || taken=0
+    done
+    [ "$taken" = 0 ] || break
+    if [ "$tenths" -le 0 ]; then
+        echo "uncial: Uncial did not open the file" >&2
+        clean_up
+        exit 1
+    fi
+    /bin/sleep 0.1
+    tenths=$((tenths - 1))
+done
+
+# From here the app alone holds the FIFO open to write: the reader ends when the last window has
+# closed, or when the app is gone.
+exec 3>&-
+wait "$reader"
+reader=
+if [ "$(/usr/bin/grep -c '^closed$' "$closed" 2>/dev/null)" != "$count" ]; then
+    echo "uncial: Uncial ended before the window was closed" >&2
+    status=1
+fi
+clean_up
 exit "$status"

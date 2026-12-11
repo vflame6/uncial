@@ -68,8 +68,9 @@ final class LocalPictures {
             return vector
         }
         let size = RemoteImageLoader.size(pixelWidth: width, pixelHeight: height, properties: properties)
-        // As large as it is ever drawn: the height Live Preview stops at, a width no column has.
-        let drawn = min(1, InlineStyle.maximumImageHeight / size.height, Self.widestColumn / size.width)
+        // As large as it is drawn: the page fits a picture to its column's width and to nothing else,
+        // and Live Preview's column is the page's.
+        let drawn = min(1, Self.widestColumn / size.width)
         let turned = (properties[kCGImagePropertyOrientation] as? Int).map { (5...8).contains($0) } ?? false
         let upright = turned ? NSSize(width: height, height: width) : NSSize(width: width, height: height)
         let kept = min(1, size.width * drawn * scale / upright.width, size.height * drawn * scale / upright.height)
@@ -85,8 +86,9 @@ final class LocalPictures {
         return image
     }
 
-    /// No text column is wider than this, in points.
-    private static let widestColumn: CGFloat = 2048
+    /// The widest a picture is kept for, in points: the themes' columns are 680 to 780 wide. A wider
+    /// one (a large text size, the readable column turned off in a wide window) scales the bitmap up.
+    static let widestColumn: CGFloat = 1024
 
     /// `image` is about to be drawn: it gets its bitmap if it has none, and keeps it for now.
     func willDraw(_ image: NSImage) {

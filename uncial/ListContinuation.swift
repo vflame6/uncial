@@ -3,7 +3,7 @@ import Foundation
 /// What Return does inside a list item or block quote: continue it, or end an empty one.
 nonisolated enum ListContinuation {
     // 1 quote prefixes, 2 indentation, 3 bullet, 4 number, 5 delimiter, 6 spacing, 7 task box with its spacing
-    private static let item = try! NSRegularExpression(pattern: #"^((?:[ \t]{0,3}>[ \t]?)*)([ \t]*)(?:([-+*])|(\d{1,9})([.)]))([ \t]+)(\[[ xX]\][ \t]+)?"#)
+    static let item = try! NSRegularExpression(pattern: #"^((?:[ \t]{0,3}>[ \t]?)*)([ \t]*)(?:([-+*])|(\d{1,9})([.)]))([ \t]+)(\[[ xX]\][ \t]+)?"#)
     private static let quote = try! NSRegularExpression(pattern: #"^((?:[ \t]{0,3}>[ \t]?)+)"#)
 
     /// The edit Return performs at `caret`, or nil for an ordinary line break. Inside an item the new

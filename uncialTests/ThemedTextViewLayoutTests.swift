@@ -37,8 +37,12 @@ import UncialCore
         (text as NSString).range(of: needle).location
     }
 
-    /// A few lines of every construct Live Preview renders.
+    /// A few lines of every construct Live Preview renders, those that reach across lines above all:
+    /// front matter and tables (one picture for all their lines), paragraphs written over several
+    /// lines, a callout folded shut, a footnote the page moves and one it sets where it is written, a
+    /// definition the page does not show.
     private static let sampler = [
+        "---", "title: Sample", "---", "",
         "# Title", "",
         "A paragraph with **bold**, *italic*, `code`, a [link](https://example.com) and a footnote[^1].", "",
         "## Heading two", "",
@@ -56,7 +60,14 @@ import UncialCore
         "<b>bold</b> and <i>italic</i> HTML", "",
         "---", "",
         "[^1]: The footnote.", "",
-        "The end.", "",
+        "A paragraph written over", "three lines of the source", "with an emoji :tada: in it.", "",
+        "<p align=\"center\">", "  centered <b>text</b>", "</p>", "",
+        "> [!tip]- Folded", "> its hidden body", "",
+        "A [reference][ref], H<sub>2</sub>O and a long line of code:", "",
+        "```", "a line of code that is much longer than the column is wide, so that it runs out of its box and is cut at the edge of the box instead of wrapping", "```", "",
+        "[ref]: https://example.com/ref", "",
+        "The end, with a second footnote[^2].", "",
+        "[^2]: The second footnote, written at the text's end, where the page sets it.", "",
     ].joined(separator: "\n")
 
     /// An editor on `text` with a picture for every image, diagram and formula, drawn before it returns.
@@ -298,7 +309,10 @@ import UncialCore
         landings.forEach { $0(picture) }
         await eventually { !view.resolvedImages.isEmpty }
         #expect(view.resolvedImages.count == 1)
-        #expect(abs(view.frame.height - height - 300 - InlineStyle.imageGap) < 1)
+        // The picture stands on its line's baseline, as on the page: the line grows by what the
+        // picture reaches above the text's own line.
+        let line = view.style.pageLine(for: view.style.body, lineHeight: view.style.typography.lineHeight)
+        #expect(abs(view.frame.height - height - (300 - line.baseline)) < 1)
         #expect(abs(editor.visibleTop(ofCharacterAt: caret) - top) < 1)
     }
 

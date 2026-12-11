@@ -39,6 +39,17 @@ import Testing
         #expect(cleared == 1)
     }
 
+    /// The document controller notes the scratch file of every untitled document it opens; the menu
+    /// lists none of them. A document saved from an untitled one is at its own place and listed.
+    @Test func leavesOutUntitledDocumentsScratchFiles() throws {
+        let untitled = UntitledDocuments(folder: folder.url("untitled", isDirectory: true))
+        let scratch = try untitled.makeScratch()
+        let gone = try untitled.makeScratch()
+        untitled.discard(gone)
+        let saved = try folder.file("notes/Untitled.md")
+        #expect(RecentDocumentsMenu.listed([scratch, saved, gone], untitled: untitled) == [saved])
+    }
+
     /// With nothing recent, a disabled Clear Menu is all there is.
     @Test func anEmptyListLeavesClearMenuDisabled() {
         let menu = filled(RecentDocumentsMenu(urls: { [] }, open: { _ in }, clear: {}))

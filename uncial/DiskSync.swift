@@ -1,3 +1,5 @@
+import Foundation
+
 /// Decides what to do when the file changes on disk under an open editor.
 nonisolated enum DiskSync {
     enum Action: Equatable {
@@ -31,9 +33,9 @@ nonisolated enum ExternalChangePolicy: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .ask: "Ask"
-        case .keepLocal: "Keep my edits"
-        case .reload: "Reload the file"
+        case .ask: String(localized: "Ask")
+        case .keepLocal: String(localized: "Keep my edits")
+        case .reload: String(localized: "Reload the file")
         }
     }
 }

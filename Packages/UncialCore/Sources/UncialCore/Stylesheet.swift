@@ -5,6 +5,8 @@ import Foundation
 /// The `.hljs-…` rules color highlighted code through the `--code-…` variables, one per
 /// `CodeHighlighter.Scope`, which every theme sets to its `SyntaxPalette` values; the `.callout` rules
 /// take their colors from `--callout-<role>` variables, one per `Callouts.Role`, set to `CalloutPalette`.
+/// The `.code-block` and `.copy-code` rules dress what the app's window adds around a code block with
+/// its own script (`PreviewScripts.copyButtons`); no other page has those elements.
 /// `@media print` lays the page out for paper (the PDF export, and a browser printing an exported page);
 /// WebKit honors `break-inside: avoid` but not `break-after: avoid`, hence `.print-keep`.
 public enum Stylesheet {
@@ -13,9 +15,15 @@ public enum Stylesheet {
     /// that one `color-scheme`, so WebKit resolves the system colors and paints the canvas in it, and
     /// every `prefers-color-scheme` block is applied or dropped: that query answers for the window the
     /// page is shown in, and no CSS changes it. With `systemColors` (a page for other browsers) the
-    /// WebKit-only system colors become variables with those values (`portable(_:colors:)`).
-    public static func css(for theme: Theme, appearance: PageAppearance = .system, systemColors: SystemColors? = nil) -> String {
+    /// WebKit-only system colors become variables with those values (`portable(_:colors:)`). `custom`,
+    /// the user's own stylesheet, comes last, so its rules win over the theme's, and goes through the
+    /// same two steps: its system colors travel, its light and dark blocks follow a fixed appearance.
+    public static func css(for theme: Theme, appearance: PageAppearance = .system, systemColors: SystemColors? = nil, custom: String = "") -> String {
         var css = base + "\n" + themeBlock(for: theme)
+        let custom = embeddable(custom)
+        if !custom.isEmpty {
+            css += "\n" + custom
+        }
         if let systemColors {
             css = portable(css, colors: systemColors)
         }
@@ -24,6 +32,16 @@ public enum Stylesheet {
         case .light: return fixed(css, to: "light")
         case .dark: return fixed(css, to: "dark")
         }
+    }
+
+    private static let styleEnd = try! NSRegularExpression(pattern: #"</(?=style)"#, options: .caseInsensitive)
+
+    /// The user's stylesheet as it goes into the page's `<style>` element: nothing for a blank one, and
+    /// `</style` spelled `<\/style`, which a CSS string reads the same and the HTML parser does not take
+    /// for the element's end.
+    static func embeddable(_ custom: String) -> String {
+        let trimmed = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+        return styleEnd.stringByReplacingMatches(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length), withTemplate: #"<\\/"#)
     }
 
     private static let systemColor = try! NSRegularExpression(pattern: #"-apple-system-([a-z]+(?:-[a-z]+)*)"#)
@@ -63,7 +81,8 @@ public enum Stylesheet {
         return ":root {\n\(light)\n}\n@media (prefers-color-scheme: dark) {\n  :root {\n\(dark)\n  }\n}\n" + result
     }
 
-    private static let colorSchemeQuery = try! NSRegularExpression(pattern: #"@media \(prefers-color-scheme: (light|dark)\) \{"#)
+    /// However it is spaced: the user's stylesheet goes through `fixed(_:to:)` too.
+    private static let colorSchemeQuery = try! NSRegularExpression(pattern: #"@media\s*\(\s*prefers-color-scheme\s*:\s*(light|dark)\s*\)\s*\{"#)
 
     /// `css` with `color-scheme: light dark` narrowed to `scheme` and each `@media (prefers-color-scheme: …)`
     /// block replaced by its rules when it names `scheme`, removed otherwise.
@@ -128,6 +147,14 @@ public enum Stylesheet {
     code { padding: .2em .4em; margin: 0; font-size: 85%; color: var(--code-fg); background: var(--code-bg); border-radius: var(--radius); white-space: break-spaces; }
     pre { padding: 16px; overflow: auto; font-size: 85%; line-height: 1.45; color: var(--code-fg); background: var(--code-bg); border-radius: var(--radius); }
     pre code { padding: 0; margin: 0; font-size: 100%; color: inherit; background: transparent; border: 0; white-space: pre; word-break: normal; }
+    .code-block { margin: 0 0 16px; }
+    .code-block > pre { margin-bottom: 0; }
+    .copy-code-anchor { position: relative; height: 0; }
+    .copy-code { position: absolute; top: 6px; right: 6px; z-index: 1; display: inline-flex; padding: 5px; margin: 0; line-height: 0; color: var(--muted); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); opacity: 0; transition: opacity .12s; cursor: pointer; -webkit-appearance: none; appearance: none; -webkit-user-select: none; user-select: none; }
+    .code-block:hover .copy-code, .copy-code:focus-visible, .copy-code.copied { opacity: 1; }
+    .copy-code:hover { color: var(--fg); }
+    .copy-code.copied { color: var(--callout-success); }
+    .copy-code svg { width: 16px; height: 16px; }
     .hljs-comment, .hljs-quote { color: var(--code-comment); }
     .hljs-keyword, .hljs-doctag, .hljs-template-tag { color: var(--code-keyword); }
     .hljs-string, .hljs-regexp, .hljs-char.escape_, .hljs-code, .hljs-formula { color: var(--code-string); }
@@ -190,7 +217,13 @@ public enum Stylesheet {
     a.footnote-backref { font-family: var(--font-mono); text-decoration: none; }
     section.footnotes { margin-top: 32px; padding-top: 8px; font-size: 85%; color: var(--muted); border-top: 1px solid var(--border); }
     section.footnotes p { margin-bottom: 8px; }
-    pre.front-matter { color: var(--muted); font-size: 80%; background: transparent; border: 1px dashed var(--border); }
+    details.front-matter { color: var(--muted); font-size: 85%; }
+    details.front-matter table { margin: 8px 0 0; }
+    details.front-matter th, details.front-matter td { padding: 4px 10px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+    details.front-matter th { white-space: nowrap; }
+    details.front-matter td { white-space: pre-wrap; }
+    details.front-matter tr, details.front-matter tbody tr:nth-child(2n) { background: transparent; border-top: 0; }
+    details.front-matter pre { margin: 8px 0 0; font-size: 100%; background: transparent; border: 1px dashed var(--border); }
     :target { scroll-margin-top: 16px; }
     @media print {
       .markdown-body { max-width: none; padding: 0; }
@@ -199,6 +232,7 @@ public enum Stylesheet {
       pre, table, figure, img, .callout, p.math, .print-keep { break-inside: avoid; }
       pre, pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
       table { display: table; width: auto; }
+      .copy-code { display: none; }
       .markdown-body > .print-keep:first-child > :first-child { margin-top: 0; }
     }
     """#

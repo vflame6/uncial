@@ -2,9 +2,18 @@ import AppKit
 import UncialCore
 import WebKit
 
-/// One diagram as Live Preview wants it: a bitmap in the editor's current look.
+/// One diagram, or one table, as Live Preview wants it: a bitmap in the editor's current look.
 nonisolated struct DiagramRequest: Hashable {
-    /// The fence text, as `MermaidRenderer.key(for:)` normalizes it.
+    enum Kind: Hashable {
+        /// A mermaid fence.
+        case diagram
+        /// A block of Markdown drawn as the page draws it: a table, or the front matter, which the page
+        /// folds into one line.
+        case table
+    }
+
+    var kind = Kind.diagram
+    /// The fence text, as `MermaidRenderer.key(for:)` normalizes it; a table's or the front matter's Markdown.
     let source: String
     let theme: Theme
     let dark: Bool
@@ -206,6 +215,11 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
     /// engine accepts it.
     func image(for request: DiagramRequest) async -> NSImage? {
         if let cached = imageCache[request] { return cached }
+        if request.kind == .table {
+            let image = await tableImage(for: request)
+            if let image { cache(image, for: request) }
+            return image
+        }
         let svg: String
         // beautiful-mermaid's layout takes hundreds of milliseconds for a large diagram (PERF-8): off the
         // main actor; MermaidRenderer is thread-safe.
@@ -240,6 +254,47 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
         if let image { cache(image, for: request) }
         return image
     }
+
+    /// A table as the page has it: its Markdown rendered by the page's own pipeline and laid out by
+    /// WebKit with the theme's sheet in a block `request.width` wide, where a table wider than that
+    /// wraps its cells as it does on the page. The stage is zoomed like the page (`pageZoom`), and the
+    /// picture covers the table's box. Front matter is drawn the same way: the picture is the page's
+    /// folded block (`details.front-matter`), as wide as the stage.
+    private func tableImage(for request: DiagramRequest) async -> NSImage? {
+        let source = request.source
+        let html = await Task.detached(priority: .userInitiated) { MarkdownRenderer().renderBody(source) }.value
+        return await serialized { () -> NSImage? in
+            guard let webView = await self.prepare(theme: request.theme) else { return nil }
+            self.ensureWindow(around: webView)
+            webView.appearance = NSAppearance(named: request.dark ? .darkAqua : .aqua)
+            let measure = """
+            const stage = document.getElementById("stage");
+            stage.style.zoom = zoom;
+            stage.style.width = (width / zoom) + "px";
+            stage.style.fontSize = "";
+            stage.style.padding = "";
+            stage.style.textAlign = "left";
+            stage.innerHTML = html;
+            await new Promise(resolve => setTimeout(resolve, 30));
+            const table = stage.querySelector("details.front-matter") || stage.querySelector("table");
+            if (!table) { return null; }
+            const box = table.getBoundingClientRect();
+            return [box.left + window.scrollX, box.top + window.scrollY, box.width, box.height];
+            """
+            let width = max(40, min(request.width, 4000)).rounded(.down)
+            let arguments: [String: Any] = ["html": html, "width": Double(width), "zoom": Double(request.scale)]
+            guard let box = try? await self.withTimeout({ try await webView.callAsyncJavaScript(measure, arguments: arguments, in: nil, contentWorld: .page) }) as? [Double],
+                  box.count == 4, box[2] > 0, box[3] > 0 else {
+                _ = try? await self.withTimeout { try await webView.callAsyncJavaScript(Self.clearStage, arguments: [:], in: nil, contentWorld: .page) }
+                return nil
+            }
+            let rect = CGRect(x: box[0], y: box[1], width: box[2], height: box[3])
+            return await self.snapshot(of: rect, pixelsPerPoint: 2, pointSize: rect.size, in: webView)
+        }
+    }
+
+    /// Empties the stage and takes back what a table's picture set on it.
+    private static let clearStage = "const stage = document.getElementById('stage'); stage.innerHTML = ''; stage.style.zoom = ''; stage.style.textAlign = '';"
 
     private func cache(_ image: NSImage, for request: DiagramRequest) {
         guard imageCache.updateValue(image, forKey: request) == nil else { return }
@@ -284,7 +339,11 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
             let rect = CGRect(x: floor(box[0]) - 1, y: floor(box[1]) - 1, width: ceil(box[0] + box[2]) - floor(box[0]) + 2, height: ceil(box[1] + box[3]) - floor(box[1]) + 2)
             let baseline = min(max((box[4] - rect.minY).rounded(), 0), rect.height)
             guard let snapshot = await self.snapshot(of: rect, pixelsPerPoint: 2, pointSize: rect.size, in: webView) else { return nil }
-            return MathPicture(image: snapshot, size: rect.size, baseline: baseline)
+            // The line holds the formula's own box; the picture is cut a little larger.
+            // (A block of display math has the marker on the line after it: it stands on the baseline.)
+            let above = min(max(box[4] - box[1], 0), box[3])
+            let formula = MathPicture.Box(above: above, below: box[3] - above, width: box[2], left: box[0] - rect.minX)
+            return MathPicture(image: snapshot, size: rect.size, baseline: baseline, box: formula)
         }
         if let picture { mathCache[request] = picture }
         return picture
@@ -304,7 +363,7 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
         configuration.snapshotWidth = NSNumber(value: Double(rect.width * pixelsPerPoint))
         guard let snapshot = try? await withTimeout({ try await webView.takeSnapshot(configuration: configuration) }) else { return nil }
         snapshot.size = pointSize
-        _ = try? await withTimeout { try await webView.callAsyncJavaScript("document.getElementById('stage').innerHTML = '';", arguments: [:], in: nil, contentWorld: .page) }
+        _ = try? await withTimeout { try await webView.callAsyncJavaScript(Self.clearStage, arguments: [:], in: nil, contentWorld: .page) }
         return snapshot
     }
 

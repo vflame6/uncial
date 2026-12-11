@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import UncialCore
 
@@ -79,5 +80,69 @@ import Testing
         let markdown = (1...50).map { "para \($0)" }.joined(separator: "\n\n")
         #expect(MarkdownOutline.blocks(in: markdown, limit: 7).count == 7)
         #expect(MarkdownOutline.blocks(in: "").isEmpty)
+    }
+
+    // MARK: Headings
+
+    typealias Heading = MarkdownOutline.Heading
+
+    /// The outline sidebar's rows: every heading, `#` or underlined, with its level and the line of the
+    /// document it starts on, which is where a click sends the panes.
+    @Test func headingsCarryLevelTextAndLine() {
+        let headings = MarkdownOutline.headings(in: "# One\n\ntext\n\nTwo\n===\n\nThree\nmore\n---\n\n### Four ###\n###### Six\n")
+        #expect(headings == [
+            Heading(level: 1, text: "One", line: 1), Heading(level: 1, text: "Two", line: 5), Heading(level: 2, text: "Three more", line: 8),
+            Heading(level: 3, text: "Four", line: 12), Heading(level: 6, text: "Six", line: 13),
+        ])
+        #expect(MarkdownOutline.headings(in: "").isEmpty)
+        #expect(MarkdownOutline.headings(in: "no heading here\n").isEmpty)
+    }
+
+    /// Lines count in the whole document, as the editor and the page's `data-sourcepos` count them:
+    /// cmark never sees the front matter, so its lines are added.
+    @Test(arguments: ["\n", "\r\n"])
+    func headingLinesCountTheFrontMatter(lineBreak: String) {
+        let markdown = ["---", "title: x", "tags: [a]", "---", "", "# Title", "", "text", "", "## Next"].joined(separator: lineBreak)
+        #expect(MarkdownOutline.headings(in: markdown) == [Heading(level: 1, text: "Title", line: 6), Heading(level: 2, text: "Next", line: 10)])
+        let plain = ["# Title", "", "## Next"].joined(separator: lineBreak)
+        #expect(MarkdownOutline.headings(in: plain).map(\.line) == [1, 3])
+    }
+
+    /// A heading's text is what the page shows: no markers, no tags, a code span's text, an image's alt text.
+    @Test func headingTextIsWhatThePageShows() {
+        let headings = MarkdownOutline.headings(in: "## Some **bold** *soft* `code` [link](x) ![alt](i.png) ~~gone~~ <b>raw</b> &amp; \\*\n")
+        #expect(headings == [Heading(level: 2, text: "Some bold soft code link alt gone raw & *", line: 1)])
+    }
+
+    /// A formula keeps its TeX, as on the page, where cmark never reads it (`MathSource`); and a `#` line
+    /// inside a `$$` block is the formula's, not a heading.
+    @Test func headingsLeaveFormulasAlone() {
+        #expect(MarkdownOutline.headings(in: "# Area $a*b$ and $c*d$\n") == [Heading(level: 1, text: "Area $a*b$ and $c*d$", line: 1)])
+        #expect(MarkdownOutline.headings(in: "$$\nx\n# y\n$$\n\n# Real\n") == [Heading(level: 1, text: "Real", line: 6)])
+    }
+
+    /// The outline and the page agree on where every heading is: a click scrolls the page to the block
+    /// whose `data-sourcepos` starts on the heading's line.
+    @Test func headingLinesAreThePagesSourcePositions() throws {
+        let markdown = "---\ntitle: x\n---\n# One\n\n$$\na\n# b\n$$\n\n> ## Two\n\n- item\n\n  ### Three\n\nFour\n====\n\n> [!note] Callout\n> #### Five\n"
+        let html = MarkdownRenderer().renderBody(markdown, sourcePositions: true)
+        let heading = try NSRegularExpression(pattern: #"<h([1-6])[^>]*\sdata-sourcepos="(\d+):"#)
+        let source = html as NSString
+        let onPage = heading.matches(in: html, range: NSRange(location: 0, length: source.length)).map { match in
+            [Int(source.substring(with: match.range(at: 1))) ?? 0, Int(source.substring(with: match.range(at: 2))) ?? 0]
+        }
+        let headings = MarkdownOutline.headings(in: markdown)
+        #expect(headings.map(\.text) == ["One", "Two", "Three", "Four", "Five"])
+        #expect(headings.map { [$0.level, $0.line] } == onPage)
+        #expect(headings.map(\.line) == [4, 11, 15, 17, 21])
+    }
+
+    /// Headings inside a quote or a list item are headings of the page too; a `#` line in code is code,
+    /// and a heading without text has nothing to list.
+    @Test func headingsNestAndSkipCodeAndEmptyOnes() {
+        let markdown = "> # Quoted\n\n- ## In a list\n\n```\n# code\n```\n\n    # indented code\n\n#\n\n## \n\n# ![](picture.png)\n\n# Last\n"
+        #expect(MarkdownOutline.headings(in: markdown) == [
+            Heading(level: 1, text: "Quoted", line: 1), Heading(level: 2, text: "In a list", line: 3), Heading(level: 1, text: "Last", line: 17),
+        ])
     }
 }

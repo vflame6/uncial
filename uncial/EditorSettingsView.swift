@@ -80,7 +80,7 @@ struct EditorSettingsView: View {
             } header: {
                 Text("Live Preview")
             } footer: {
-                Text("Centers up to \(Int(InlineLayout.readableWidth)) points of text, like the rendered page. Split View and Raw Editor always use the full width.")
+                Text("Puts the text where the rendered page has it: the theme’s column, centered. Split View and Raw Editor always use the full width.")
             }
 
             Section {
@@ -104,12 +104,12 @@ struct EditorSettingsView: View {
     /// The Saving footer: when the file is written and what happens to unsaved edits when another program changes it.
     static func savingFooter(autosave: Bool, policy: ExternalChangePolicy) -> String {
         let saving = autosave
-            ? "Edits are written to the file half a second after you stop typing."
-            : "Edits are written when you save with \(AppShortcut.save.display). Closing a window, quitting or reloading with unsaved edits asks first."
+            ? String(localized: "Edits are written to the file half a second after you stop typing.")
+            : String(localized: "Edits are written when you save with \(AppShortcut.save.display). Closing a window, quitting or reloading with unsaved edits asks first.")
         let external = switch policy {
-        case .ask: "If another program changes the file while you have unsaved edits, Uncial asks whether to keep them or reload."
-        case .keepLocal: "If another program changes the file while you have unsaved edits, your edits replace its new contents at the next save."
-        case .reload: "If another program changes the file while you have unsaved edits, the file's new contents replace them."
+        case .ask: String(localized: "If another program changes the file while you have unsaved edits, Uncial asks whether to keep them or reload.")
+        case .keepLocal: String(localized: "If another program changes the file while you have unsaved edits, your edits replace its new contents at the next save.")
+        case .reload: String(localized: "If another program changes the file while you have unsaved edits, the file's new contents replace them.")
         }
         return saving + " " + external
     }

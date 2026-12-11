@@ -6,8 +6,67 @@ import cmark_gfm_extensions
 /// list markers, quotes, code, rules, table rows and the inline styles of their text. For renderers
 /// that cannot show HTML, such as the thumbnail extension, which draws it with AppKit. Markers
 /// are gone; HTML blocks and front matter are skipped. A callout's title (`Callouts`) is a strong
-/// paragraph of its own, the marker gone.
+/// paragraph of its own, the marker gone. `headings(in:)` is the document's table of contents, for the
+/// app's outline sidebar.
 public enum MarkdownOutline {
+    /// A heading of the document, as an outline lists it.
+    public struct Heading: Equatable, Sendable {
+        /// 1 to 6.
+        public let level: Int
+        /// The heading's text as the page shows it: no markers or tags, a code span's text, an image's alt text.
+        public let text: String
+        /// The 1-based line of the whole document the heading starts on, front matter counted: the
+        /// line the editor numbers and the page's `data-sourcepos` names.
+        public let line: Int
+
+        public init(level: Int, text: String, line: Int) {
+            self.level = level
+            self.text = text
+            self.line = line
+        }
+    }
+
+    /// Every heading of the document in order, `#` and underlined alike, inside quotes and list items
+    /// too; one without text is left out. cmark reads what the page's renderer hands it: the body after
+    /// the front matter, with the formulas taken out (`MathSource`), so a `#` line of a `$$` block is no
+    /// heading here either and a formula in a heading keeps its TeX.
+    public static func headings(in markdown: String) -> [Heading] {
+        let offset = FrontMatter.bodyLineOffset(of: markdown)
+        let math = MathSource(FrontMatter.split(markdown).body)
+        return GFMRenderer.withDocument(math.masked) { document, _ in
+            var headings: [Heading] = []
+            guard let iterator = cmark_iter_new(document) else { return headings }
+            defer { cmark_iter_free(iterator) }
+            var current: (level: Int, line: Int, text: String)?
+            while true {
+                let event = cmark_iter_next(iterator)
+                guard event != CMARK_EVENT_DONE, let node = cmark_iter_get_node(iterator) else { break }
+                let type = cmark_node_get_type(node)
+                if type == CMARK_NODE_HEADING {
+                    if event == CMARK_EVENT_ENTER {
+                        current = (Int(cmark_node_get_heading_level(node)), Int(cmark_node_get_start_line(node)) + offset, "")
+                    } else if let heading = current {
+                        current = nil
+                        let text = math.restore(inText: heading.text).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty {
+                            headings.append(Heading(level: heading.level, text: text, line: heading.line))
+                        }
+                    }
+                } else if event == CMARK_EVENT_ENTER, current != nil {
+                    switch type {
+                    case CMARK_NODE_TEXT, CMARK_NODE_CODE:
+                        current?.text += cmark_node_get_literal(node).map { String(cString: $0) } ?? ""
+                    case CMARK_NODE_SOFTBREAK, CMARK_NODE_LINEBREAK:
+                        current?.text += " "
+                    default:
+                        break
+                    }
+                }
+            }
+            return headings
+        } ?? []
+    }
+
     public struct Run: Equatable, Sendable {
         public var text: String
         public var isStrong = false

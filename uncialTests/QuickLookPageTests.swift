@@ -30,6 +30,26 @@ import WebKit
         #expect(listener.connections > 0)
     }
 
+    /// The user's stylesheet is part of Quick Look's page and under the same policy: with remote
+    /// content off a picture it names is not fetched; on, it is.
+    @Test func customStylesheetFollowsTheRemoteContentChoice() async throws {
+        let listener = try LoopbackListener()
+        await listener.start()
+        defer { listener.stop() }
+        let css = "body { background-image: url('http://127.0.0.1:\(listener.port)/paper.png'); } p { color: rgb(1, 2, 3); }"
+        let color: (WKWebView) async throws -> String = { webView in
+            try await Task.sleep(for: .milliseconds(700))
+            return try await webView.evaluateJavaScript("getComputedStyle(document.querySelector('p')).color") as? String ?? ""
+        }
+        // As `renderDocument` wraps the page with remote content off, and on.
+        let offline = HTMLDocument.wrap(body: "<p>text</p>", title: "t", contentSecurityPolicy: HTMLDocument.offlinePolicy, customCSS: css)
+        #expect(try await withWebPage(offline, color) == "rgb(1, 2, 3)")
+        #expect(listener.connections == 0)
+        let online = HTMLDocument.wrap(body: "<p>text</p>", title: "t", customCSS: css)
+        #expect(try await withWebPage(online, color) == "rgb(1, 2, 3)")
+        #expect(listener.connections > 0)
+    }
+
     /// The page follows the app's Light or Dark setting whatever the appearance of the view showing it
     /// (Quick Look's window), in every theme: the macOS theme's system colors through `color-scheme`,
     /// the others' dark values and the diagram's dark drawing through the fixed sheet. System follows the view.

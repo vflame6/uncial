@@ -5,7 +5,8 @@ import SwiftUI
 /// Stands between a document window and the unsaved edits of a manually saved document: shows the
 /// edited dot in the close button, asks before the window closes or the document reverts, asks what
 /// to do when another program changes the file, and lists the windows the app must ask about before
-/// it quits. It also puts the window where its document was last time (`DocumentWindowFrames`).
+/// it quits. It also puts the window where its document was last time (`DocumentWindowFrames`), and for
+/// an untitled document (`UntitledDocuments`) names the window and asks where its first save goes.
 ///
 /// Installed as the window's delegate in front of SwiftUI's own window controller, which was the
 /// delegate before (probed 2026-09-16: `AppKitWindowController`, and it answers `windowShouldClose`);
@@ -20,6 +21,11 @@ final class DocumentWindowGuard: NSObject, NSWindowDelegate {
     private static let associationKey = UnsafeMutableRawPointer.allocate(byteCount: 1, alignment: 1)
     /// Where document windows were. The unit tests' host keeps them in memory, out of the user's defaults.
     static var frames = DocumentWindowFrames(defaults: AppDelegate.isTestHost(ProcessInfo.processInfo.environment) ? nil : .standard)
+    /// What the `uncial` command asks for the documents it opens (`--wait`, `--mode`, `--line`). The unit
+    /// tests' host reads none, unless a test brings a folder of its own.
+    static var requests: CommandLineRequests? = AppDelegate.isTestHost(ProcessInfo.processInfo.environment) ? nil : .shared
+    /// The commands waiting for this window to close (`uncial --wait`).
+    private var waiters: [CommandLineWaiter] = []
 
     /// The window's guard, created on first use, now watching `model`.
     @discardableResult
@@ -31,8 +37,13 @@ final class DocumentWindowGuard: NSObject, NSWindowDelegate {
         } else {
             guardian = DocumentWindowGuard(window: window, model: model)
             objc_setAssociatedObject(window, associationKey, guardian, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            // A window that appears: what the command asked for its document, once its view is in place.
+            DispatchQueue.main.async { [weak guardian] in
+                if let guardian { requests?.deliver(to: guardian) }
+            }
         }
         model.externalChangeResolver = { [weak guardian] _ in await guardian?.askExternalChange() ?? .keepLocal }
+        guardian.dressUntitled()
         return guardian
     }
 
@@ -58,12 +69,25 @@ final class DocumentWindowGuard: NSObject, NSWindowDelegate {
         NSApp.orderedWindows.filter { $0.windowController?.document != nil }.compactMap { installed(on: $0) }
     }
 
+    /// Every open document window gets what the `uncial` command asked for its document. The command
+    /// says when it has written requests: a document that is open already brings no window to look
+    /// them up (see `install`).
+    static func deliverRequests() {
+        guard let requests else { return }
+        open.forEach { requests.deliver(to: $0) }
+    }
+
     /// Asks about every window in turn, front to back, before the app quits, bringing a hidden app
     /// and a minimized window back on screen first. False as soon as one answer is Cancel (or a
     /// save fails); true when every document was saved or given up.
     static func review(_ guards: [DocumentWindowGuard]) async -> Bool {
         for guardian in guards {
-            if NSApp.isHidden { NSApp.unhide(nil) }
+            // Unhiding brings the app forward, which the unit tests' host never is (`TestHost`).
+            if NSApp.isHidden, TestHost.isHeadless {
+                NSApp.unhideWithoutActivation()
+            } else if NSApp.isHidden {
+                NSApp.unhide(nil)
+            }
             if guardian.window?.isMiniaturized == true { guardian.window?.deminiaturize(nil) }
             guardian.window?.makeKeyAndOrderFront(nil)
             guard await guardian.resolveUnsavedChanges() else { return false }
@@ -78,6 +102,53 @@ final class DocumentWindowGuard: NSObject, NSWindowDelegate {
         super.init()
         window.delegate = self
         place(window)
+        // The window controller names the window after its document's file whenever it likes.
+        titleObservations = [
+            window.observe(\.title) { [weak self] _, _ in MainActor.assumeIsolated { self?.dressUntitled() } },
+            window.observe(\.representedURL) { [weak self] _, _ in MainActor.assumeIsolated { self?.dressUntitled() } },
+        ]
+    }
+
+    // MARK: - Untitled documents
+
+    /// Asks where an untitled document goes on its first save: the chosen file, nil on Cancel. A save
+    /// panel on a sheet over the window; the unit tests answer in its place.
+    static var chooseLocation: @MainActor (NSWindow) async -> URL? = { await NewDocumentCommand.askLocation(in: $0) }
+
+    private var titleObservations: [NSKeyValueObservation] = []
+
+    /// An untitled document's window is called "Untitled", not after its scratch file, has no proxy
+    /// icon that leads to that file, and is not one to restore at the next launch, when the file is gone.
+    private func dressUntitled() {
+        guard let window, model?.isUntitled == true else { return }
+        if window.title != UntitledDocuments.title { window.title = UntitledDocuments.title }
+        if window.representedURL != nil { window.representedURL = nil }
+        if window.isRestorable { window.isRestorable = false }
+    }
+
+    /// File ▸ Save: writes the document, or, for an untitled one, asks where on a sheet first (not
+    /// behind a sheet that is up: the question itself, when ⌘S comes twice).
+    func save() {
+        guard let model, model.saveNow() == .needsLocation, let window, window.attachedSheet == nil else { return }
+        Task { @MainActor in _ = await self.saveToChosenPlace(model, in: window) }
+    }
+
+    /// An untitled document's first save: true once its text is in the file the user chose and the
+    /// window is that file's. False on Cancel, behind another sheet, or when the write failed (the
+    /// window says why); the document is untitled as before then.
+    private func saveToChosenPlace(_ model: DocumentViewModel, in window: NSWindow) async -> Bool {
+        guard await sheetIsGone(from: window) else { return false }
+        // A save that was waiting behind this one's panel.
+        guard model.isUntitled else { return true }
+        guard let url = await Self.chooseLocation(window), model.save(to: url) == .written else { return false }
+        // The window's document is that file now: title, proxy icon and SwiftUI's document follow.
+        if let document = window.windowController?.document as? NSDocument {
+            document.fileURL = url
+            document.fileModificationDate = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        }
+        window.isRestorable = true
+        NSDocumentController.shared.noteNewRecentDocumentURL(url)
+        return true
     }
 
     /// The window is going: its place is kept, its model saves what saves on its own and stops (SwiftUI
@@ -86,7 +157,19 @@ final class DocumentWindowGuard: NSObject, NSWindowDelegate {
         rememberFrame()
         model?.saveIfAutomatic()
         model?.close()
+        releaseWaiters()
         next?.windowWillClose?(notification)
+    }
+
+    /// Commands that return when this window closes (`uncial --wait`, so `git commit` with Uncial as its editor).
+    func keep(_ waiters: [CommandLineWaiter]) {
+        self.waiters += waiters
+    }
+
+    /// After the window's last save: the command reads the file next.
+    private func releaseWaiters() {
+        waiters.forEach { $0.release() }
+        waiters = []
     }
 
     // MARK: - The window's place
@@ -97,7 +180,7 @@ final class DocumentWindowGuard: NSObject, NSWindowDelegate {
     /// the last window's often is.
     private func place(_ window: NSWindow) {
         // Asked before the frame is set: setting it is a move, which is remembered as the document's place.
-        let own = Self.frames.ownFrame(for: model?.fileURL)
+        let own = Self.frames.ownFrame(for: placeKey)
         guard !window.isVisible, let frame = own ?? Self.frames.frame(for: nil) else { return }
         window.setFrame(from: frame)
         guard own == nil else { return }
@@ -115,7 +198,13 @@ final class DocumentWindowGuard: NSObject, NSWindowDelegate {
     /// is the screen's.
     private func rememberFrame() {
         guard let window, let model, model.isOpen, !window.styleMask.contains(.fullScreen) else { return }
-        Self.frames.remember(window.frameDescriptor, for: model.fileURL)
+        Self.frames.remember(window.frameDescriptor, for: placeKey)
+    }
+
+    /// The file a window's place is kept under: none for an untitled document, whose scratch file never
+    /// opens again (its window still counts as the last one).
+    private var placeKey: URL? {
+        model?.isUntitled == true ? nil : model?.fileURL
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -184,6 +273,8 @@ final class DocumentWindowGuard: NSObject, NSWindowDelegate {
             return true
         case .failed:
             return false
+        case .needsLocation:
+            return await saveToChosenPlace(model, in: window)
         case .needsDecision:
             guard await sheetIsGone(from: window) else { return false }
             let choice = await UnsavedChangesAlert.askExternalChange(documentName: model.title, in: window)

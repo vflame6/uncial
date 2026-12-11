@@ -113,117 +113,127 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
         #expect(abs(width(inline, line: 0) - renderedHeading) < 0.5)
     }
 
-    @Test func drawsBulletsAndSwitchesBack() {
-        let inline = editor("- item\ntext", presentation: .inline, caret: 8)
-        let plain = editor("- item\ntext", presentation: .source, caret: 8)
-        #expect(inline.layoutManager!.cgGlyph(at: 0) != plain.layoutManager!.cgGlyph(at: 0))
-        #expect(inline.markers.bullets == [0])
+    /// A list item's own marker hides with its indentation and the page's bullet is drawn in its place;
+    /// in the source look they are text again.
+    @Test func hidesListMarkersAndSwitchesBack() {
+        let inline = editor("- item\n\ntext", presentation: .inline, caret: 9)
+        #expect(inline.markers.isHidden(0) && inline.markers.isHidden(1) && !inline.markers.isHidden(2))
+        #expect((inline.textStorage!.attribute(.listMarker, at: 2, effectiveRange: nil) as? ListMarker)?.kind == .disc)
         inline.presentation = .source
         layout(inline)
-        #expect(inline.layoutManager!.cgGlyph(at: 0) == plain.layoutManager!.cgGlyph(at: 0))
-        #expect(inline.markers == .empty)
+        #expect(inline.markers == .empty && inline.textStorage!.attribute(.listMarker, at: 2, effectiveRange: nil) == nil)
+    }
+
+    /// Whether two colors are the same to the eye, in sRGB.
+    private func alike(_ color: NSColor?, _ other: NSColor) -> Bool {
+        guard let a = color?.usingColorSpace(.sRGB), let b = other.usingColorSpace(.sRGB) else { return false }
+        return abs(a.redComponent - b.redComponent) < 0.03 && abs(a.greenComponent - b.greenComponent) < 0.03 && abs(a.blueComponent - b.blueComponent) < 0.03
     }
 
     /// Hidden glyphs at a paragraph start belong to the previous line's fragment; decorations
-    /// must still land on their own lines only.
+    /// must still land on their own lines only: the rule on its line, the code block's box on the
+    /// fences and the code between them, one bar per quote level.
     @Test func decorationsStayOnTheirOwnLinesWhenMarkersAreHidden() {
-        let text = "- plain\n---\nafter\n\n```\ncode\n```\n> q\n> > n\nend"
-        let inline = editor(text, presentation: .inline, caret: (text as NSString).length)
+        let text = "- plain\n\n---\n\nafter\n\n```\ncode\n```\n\n> q\n> > n\n\nend"
+        let inline = editor(text, presentation: .inline, caret: (text as NSString).length) { $0.theme = .github }
         let layoutManager = inline.layoutManager as! InlineLayoutManager
-        layoutManager.codeBackground = .red
-        layoutManager.lineColor = .blue
-        let rep = background(of: inline, height: 300)
-        let left = inline.textContainerOrigin.x
-        // Lines differ in height now (code is smaller), so each is found from its line break.
-        func pixel(_ x: CGFloat, _ line: Int, _ fraction: CGFloat = 0.5) -> NSColor? {
+        let page = inline.style.page
+        let rep = background(of: inline, height: 400)
+        let left = inline.textContainerOrigin.x + inline.textContainer!.lineFragmentPadding
+        // Each line is found from its line break; its box is the used rect.
+        func pixel(_ x: CGFloat, _ line: Int) -> NSColor? {
             let newline = NSMaxRange(inline.lineIndex.range(ofLine: line))
             let glyph = layoutManager.glyphIndexForCharacter(at: min(newline, (text as NSString).length - 1))
-            let rect = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-            return rep.colorAt(x: Int(left + x), y: Int(inline.textContainerOrigin.y + rect.minY + rect.height * fraction))
+            let rect = layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+            return rep.colorAt(x: Int(left + x), y: Int(inline.textContainerOrigin.y + rect.midY))
         }
-        func isRed(_ color: NSColor?) -> Bool { color.map { $0.redComponent > 0.9 && $0.greenComponent < 0.1 } ?? false }
-        func isBlue(_ color: NSColor?) -> Bool { color.map { $0.blueComponent > 0.9 && $0.redComponent < 0.1 } ?? false }
-        #expect(!isBlue(pixel(100, 0)) && isBlue(pixel(100, 1)) && !isBlue(pixel(100, 2)))
-        #expect(!isRed(pixel(100, 3)) && isRed(pixel(100, 4)) && isRed(pixel(100, 5)) && isRed(pixel(100, 6)) && !isRed(pixel(100, 7)))
-        #expect(isBlue(pixel(3, 7)) && !isBlue(pixel(19, 7)))
-        #expect(isBlue(pixel(3, 8)) && isBlue(pixel(19, 8)))
-        #expect(!isBlue(pixel(3, 9)) && !isRed(pixel(100, 9)))
+        #expect(!alike(pixel(100, 0), page.border) && alike(pixel(100, 2), page.border) && !alike(pixel(100, 4), page.border))
+        #expect(alike(pixel(100, 6), page.codeBackground) && alike(pixel(100, 7), page.codeBackground) && alike(pixel(100, 8), page.codeBackground))
+        #expect(!alike(pixel(100, 4), page.codeBackground) && !alike(pixel(100, 10), page.codeBackground))
+        // GitHub's quote: a border a quarter em wide, then an em of padding before the next level's.
+        #expect(alike(pixel(1, 10), page.quoteBorder) && !alike(pixel(21, 10), page.quoteBorder))
+        #expect(alike(pixel(1, 11), page.quoteBorder) && alike(pixel(21, 11), page.quoteBorder))
+        #expect(!alike(pixel(1, 13), page.quoteBorder))
     }
 
-    /// A revealed rule line (setext underline, `---`, table delimiter) shows its raw text, not the rule.
+    /// A revealed rule line (`---`, a setext underline) shows its raw text, not the rule or the divider.
     @Test func revealedRulesAreNotDrawn() {
-        let text = "Title\n===\n\n---\nend"
-        let inline = editor(text, presentation: .inline, caret: 0)
+        let text = "Title\n===\n\n---\n\nend"
+        let inline = editor(text, presentation: .inline, caret: (text as NSString).length) { $0.theme = .github }
         let layoutManager = inline.layoutManager as! InlineLayoutManager
-        layoutManager.lineColor = .blue
-        func ruleDrawn(on line: Int) -> Bool {
-            let rep = background(of: inline, height: 200)
+        let page = inline.style.page
+        func used(_ line: Int) -> NSRect {
             let newline = NSMaxRange(inline.lineIndex.range(ofLine: line))
-            let fragment = layoutManager.lineFragmentRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: newline), effectiveRange: nil)
-            let color = rep.colorAt(x: Int(inline.textContainerOrigin.x + 100), y: Int(inline.textContainerOrigin.y + floor(fragment.midY)))
-            return color.map { $0.blueComponent > 0.9 && $0.redComponent < 0.1 } ?? false
+            return layoutManager.lineFragmentUsedRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: newline), effectiveRange: nil)
         }
-        #expect(ruleDrawn(on: 1) && ruleDrawn(on: 3))
+        func color(_ y: CGFloat) -> NSColor? {
+            background(of: inline, height: 200).colorAt(x: Int(inline.textContainerOrigin.x + 100), y: Int(inline.textContainerOrigin.y + y))
+        }
+        // The divider is the last pixel of the room the heading keeps under its text; the rule fills its line.
+        let room = (inline.textStorage!.attribute(.blockGap, at: 9, effectiveRange: nil) as? BlockGap)?.inside ?? 0
+        #expect(room > 5)
+        func dividerDrawn() -> Bool { alike(color(used(1).maxY + room - 0.5), page.borderMuted) }
+        func ruleDrawn() -> Bool { alike(color(used(3).midY), page.border) }
+        #expect(dividerDrawn() && ruleDrawn())
         inline.setSelectedRange(NSRange(location: 6, length: 0))
-        #expect(!ruleDrawn(on: 1) && ruleDrawn(on: 3))
+        layout(inline)
+        #expect(!dividerDrawn() && ruleDrawn())
         inline.setSelectedRange(NSRange(location: 11, length: 0))
-        #expect(ruleDrawn(on: 1) && !ruleDrawn(on: 3))
+        layout(inline)
+        #expect(dividerDrawn() && !ruleDrawn())
         #expect(inline.revealed == NSRange(location: 11, length: 4))
     }
 
-    /// The caret's lines sit in a tinted band with room above and below their text, apart from the
-    /// rendered lines around it, also where TextKit 1 would drop paragraph spacing (at the start of the
-    /// text, before a line that starts with hidden markers); the source presentation has none.
+    /// The caret's lines sit on a tinted band around their text, inside their own line boxes, so the
+    /// lines around them stay where they are; the source presentation has none.
     @Test func drawsABandBehindTheCaretLines() {
-        // "one\n" 0–3, "two\n" 4–7, "\n" 8, "## Four" 9–15.
-        let inline = editor("one\ntwo\n\n## Four", presentation: .inline, caret: 5)
+        // "one\n" 0–3, "\n" 4, "two\n" 5–8, "\n" 9, "## Four" 10–16.
+        let inline = editor("one\n\ntwo\n\n## Four", presentation: .inline, caret: 6)
         let layoutManager = inline.layoutManager as! InlineLayoutManager
         layoutManager.revealBackground = .red
         func render() -> NSBitmapImageRep { background(of: inline, height: 200) }
-        func fragment(_ index: Int) -> NSRect {
-            layoutManager.lineFragmentRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: index), effectiveRange: nil)
+        func used(_ index: Int) -> NSRect {
+            layoutManager.lineFragmentUsedRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: index), effectiveRange: nil)
         }
         func isRed(_ rep: NSBitmapImageRep, _ y: CGFloat) -> Bool {
             let color = rep.colorAt(x: Int(inline.textContainerOrigin.x + 100), y: Int(inline.textContainerOrigin.y + y))
             return color.map { $0.redComponent > 0.9 && $0.greenComponent < 0.1 } ?? false
         }
-        let font = inline.style.regular
-        func textBox(_ index: Int) -> (top: CGFloat, bottom: CGFloat) {
-            let baseline = fragment(index).minY + layoutManager.location(forGlyphAt: layoutManager.glyphIndexForCharacter(at: index)).y
-            return (baseline - font.ascender, baseline - font.descender)
-        }
+        let rendered = (used(0), used(13))
         var rep = render()
-        // The caret's line is not squeezed between the rendered ones; its text has room in the band,
-        // and a gap on either side keeps the band off the rendered lines.
-        #expect(fragment(4).height > fragment(0).height, "caret line \(fragment(4)) under \(fragment(0))")
-        #expect(isRed(rep, textBox(4).top - 2) && isRed(rep, textBox(4).bottom + 2))
-        #expect(!isRed(rep, fragment(0).maxY - 1) && !isRed(rep, fragment(8).minY) && !isRed(rep, fragment(8).midY))
+        // The caret's line keeps the body's line box, and the band is inside it.
+        #expect(abs(used(5).height - rendered.0.height) < 0.01)
+        #expect(isRed(rep, used(5).midY) && isRed(rep, used(5).minY + 2) && isRed(rep, used(5).maxY - 2))
+        #expect(!isRed(rep, used(0).midY) && !isRed(rep, used(13).midY))
         // At the start of the text.
         inline.setSelectedRange(NSRange(location: 1, length: 0))
+        layout(inline)
         rep = render()
-        #expect(isRed(rep, textBox(0).top - 2) && isRed(rep, textBox(0).bottom + 2) && !isRed(rep, fragment(4).midY))
-        // An empty line before a heading, whose hidden markers share the empty line's fragment.
-        inline.setSelectedRange(NSRange(location: 8, length: 0))
+        #expect(isRed(rep, used(0).midY) && !isRed(rep, used(5).midY))
+        // A blank line before a heading stands in the margin it is in: nothing under it moves.
+        inline.setSelectedRange(NSRange(location: 9, length: 0))
+        layout(inline)
         rep = render()
-        let heading = fragment(12)
-        #expect(isRed(rep, heading.minY - InlineStyle.revealGap - 2) && !isRed(rep, heading.minY) && !isRed(rep, fragment(4).maxY - 1))
+        #expect(used(9).height > 10 && isRed(rep, used(9).midY) && !isRed(rep, used(13).midY) && !isRed(rep, used(5).midY))
+        #expect(abs(used(13).minY - rendered.1.minY) < 0.01, "the heading moved from \(rendered.1.minY) to \(used(13).minY)")
         inline.presentation = .source
-        #expect(inline.revealed.length == 0 && !isRed(render(), heading.minY - InlineStyle.revealGap - 2))
+        layout(inline)
+        #expect(inline.revealed.length == 0 && !isRed(render(), used(9).midY))
     }
 
     /// The caret anywhere in a callout reveals the whole callout, as a fenced block does.
     @Test func revealsAWholeCalloutAroundTheCaret() {
-        // Lines: `> [!note] Hi` 0–11, `> body` 13–18, `after` 20–24.
-        let text = "> [!note] Hi\n> body\nafter"
+        // Lines: `> [!note] Hi` 0–11, `> body` 13–18, blank 20, `after` 21–25.
+        let text = "> [!note] Hi\n> body\n\nafter"
         let inside = editor(text, presentation: .inline, caret: 15)
         #expect(inside.revealed == NSRange(location: 0, length: 20))
         #expect(inside.textStorage?.attribute(.font, at: 10, effectiveRange: nil) as? NSFont == inside.style.regular)
         #expect(inside.layoutManager?.propertyForGlyph(at: inside.layoutManager!.glyphIndexForCharacter(at: 0)) != .null)
-        let outside = editor(text, presentation: .inline, caret: 22)
-        #expect(outside.revealed == NSRange(location: 20, length: 5))
+        let outside = editor(text, presentation: .inline, caret: 23)
+        #expect(outside.revealed == NSRange(location: 21, length: 5))
         #expect(outside.textStorage?.attribute(.font, at: 10, effectiveRange: nil) as? NSFont == outside.style.calloutTitleFont)
         #expect(outside.layoutManager?.propertyForGlyph(at: outside.layoutManager!.glyphIndexForCharacter(at: 2)) == .null)
-        #expect(outside.textStorage?.attribute(.blockDecoration, at: 13, effectiveRange: nil) as? String == "callout:note")
+        #expect((outside.textStorage?.attribute(.blockDecoration, at: 13, effectiveRange: nil) as? BlockDecoration)?.levels == [.callout(type: "note", x: 0, right: 0)])
     }
 
     /// Remote images load asynchronously through the injected loader and then hide their markers.
@@ -231,7 +241,7 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
         let picture = NSImage.filled(with: .red, size: NSSize(width: 20, height: 10))
         var requested: [URL] = []
         // The loader must be in place before the first render, which is what starts the fetch.
-        let inline = editor("![r](https://example.com/a.png)\nend", presentation: .inline, caret: 33) { view in
+        let inline = editor("![r](https://example.com/a.png)\n\nend", presentation: .inline, caret: 34) { view in
             view.loadsRemoteImages = true
             view.remoteImageLoader = { url, completion in
                 requested.append(url)
@@ -241,7 +251,9 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
         #expect(inline.resolvedImages.isEmpty && requested.map(\.absoluteString) == ["https://example.com/a.png"])
         await eventually { inline.resolvedImages == [0] }
         #expect(inline.resolvedImages == [0])
-        #expect(inline.markers.isHidden(0) && inline.markers.isHidden(4))
+        // The picture rides on the image's first character; the rest of its source, the alt text too, is hidden.
+        #expect(!inline.markers.isHidden(0) && inline.markers.isHidden(1) && inline.markers.isHidden(2) && inline.markers.isHidden(30))
+        #expect((inline.textStorage!.attribute(.mathPicture, at: 0, effectiveRange: nil) as? MathPicture)?.size == NSSize(width: 20, height: 10))
         inline.rehighlight()
         #expect(requested.count == 1)
     }
@@ -280,12 +292,12 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
     /// Off by default: no fetch, the image stays source; turning it on fetches.
     @Test func leavesRemoteImagesAloneUnlessAllowed() {
         var requested = 0
-        let inline = editor("![r](https://example.com/a.png)\nend", presentation: .inline, caret: 33) { view in
+        let inline = editor("![r](https://example.com/a.png)\n\nend", presentation: .inline, caret: 34) { view in
             view.remoteImageLoader = { _, _ in requested += 1 }
         }
         #expect(inline.loadsRemoteImages == false)
         #expect(requested == 0 && inline.resolvedImages.isEmpty)
-        #expect(!inline.markers.isHidden(0))
+        #expect(!inline.markers.isHidden(1))
         inline.loadsRemoteImages = true
         #expect(requested == 1)
     }
@@ -322,8 +334,8 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
     @Test func drawsDiagramsUnlessTheCaretIsInside() async throws {
         let picture = NSImage.filled(with: .blue, size: NSSize(width: 100, height: 40))
         var requests: [DiagramRequest] = []
-        // "intro\n" 0–5, "```mermaid" 6–15, "pie" 17–19, "  \"a\" : 1" 21–29, "```" 31–33, "\n" 34, "after" 35–39.
-        let inline = editor("intro\n```mermaid\npie\n  \"a\" : 1\n```\nafter", presentation: .inline, height: 300) { view in
+        // "intro\n" 0–5, "\n" 6, "```mermaid" 7–16, "pie" 18–20, "  \"a\" : 1" 22–30, "```" 32–34, "\n" 35, "\n" 36, "after" 37–41.
+        let inline = editor("intro\n\n```mermaid\npie\n  \"a\" : 1\n```\n\nafter", presentation: .inline, height: 300) { view in
             view.theme = .github
             view.diagramRenderer = { request, completion in
                 requests.append(request)
@@ -332,30 +344,31 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
         }
         #expect(inline.resolvedDiagrams.isEmpty)
         #expect(requests.map(\.source) == ["pie\n  \"a\" : 1"] && requests.first?.theme == .github && requests.first?.dark == false)
-        await eventually { inline.resolvedDiagrams == [6] }
-        #expect(inline.resolvedDiagrams == [6])
-        #expect(inline.markers.isHidden(6) && inline.markers.isHidden(33) && !inline.markers.isHidden(34))
+        await eventually { inline.resolvedDiagrams == [7] }
+        #expect(inline.resolvedDiagrams == [7])
+        #expect(inline.markers.isHidden(7) && inline.markers.isHidden(34) && !inline.markers.isHidden(35))
         let storage = inline.textStorage!
-        #expect((storage.attribute(.inlineImage, at: 34, effectiveRange: nil) as? InlineImage)?.size == NSSize(width: 100, height: 40))
-        #expect(storage.attribute(.blockDecoration, at: 6, effectiveRange: nil) == nil)
+        // The picture rides on the closing fence, without the code's box, standing on the baseline of a
+        // line of the body's as the page's figure does: the line's room under the baseline is under it.
+        #expect((storage.attribute(.mathPicture, at: 32, effectiveRange: nil) as? MathPicture)?.size == NSSize(width: 100, height: 40))
+        #expect(storage.attribute(.blockDecoration, at: 7, effectiveRange: nil) == nil)
         layout(inline)
-        // A rendered line's height ("after"; the caret's line is raw and shorter).
-        let lineHeight = inline.layoutManager!.lineFragmentRect(forGlyphAt: inline.layoutManager!.glyphIndexForCharacter(at: 37), effectiveRange: nil).height
-        let height = inline.layoutManager!.usedRect(for: inline.textContainer!).height
-        // intro, the block's one blank line, after: three lines plus the picture and its gap.
-        #expect(height > 2.5 * lineHeight + 40 && height < 3.5 * lineHeight + 40 + InlineStyle.imageGap, "height \(height) for lines of \(lineHeight)")
+        let layoutManager = inline.layoutManager!
+        let body = inline.style.pageLine(for: inline.style.body, lineHeight: inline.style.typography.lineHeight)
+        let figure = layoutManager.lineFragmentUsedRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: 32), effectiveRange: nil)
+        #expect(abs(figure.height - (40 + body.height - body.baseline)) < 0.001)
         // The caret inside the block reveals the source (the raw look, no decoration) and drops the picture.
-        inline.setSelectedRange(NSRange(location: 17, length: 0))
-        #expect(inline.revealed == NSRange(location: 6, length: 29))
-        #expect(storage.attribute(.inlineImage, at: 34, effectiveRange: nil) == nil)
-        #expect(storage.attribute(.blockDecoration, at: 6, effectiveRange: nil) == nil)
-        #expect((storage.attribute(.font, at: 17, effectiveRange: nil) as? NSFont) == inline.style.regular)
-        #expect((storage.attribute(.foregroundColor, at: 17, effectiveRange: nil) as? NSColor) == inline.style.code)
+        inline.setSelectedRange(NSRange(location: 18, length: 0))
+        #expect(inline.revealed == NSRange(location: 7, length: 29))
+        #expect(storage.attribute(.mathPicture, at: 32, effectiveRange: nil) == nil)
+        #expect(storage.attribute(.blockDecoration, at: 7, effectiveRange: nil) == nil)
+        #expect((storage.attribute(.font, at: 18, effectiveRange: nil) as? NSFont) == inline.style.regular)
+        #expect((storage.attribute(.foregroundColor, at: 18, effectiveRange: nil) as? NSColor) == inline.style.code)
         #expect(inline.resolvedDiagrams.isEmpty && requests.count == 1)
         // Leaving brings the picture back from the cache.
-        inline.setSelectedRange(NSRange(location: 37, length: 0))
-        #expect(inline.resolvedDiagrams == [6] && requests.count == 1)
-        #expect(storage.attribute(.inlineImage, at: 34, effectiveRange: nil) != nil)
+        inline.setSelectedRange(NSRange(location: 39, length: 0))
+        #expect(inline.resolvedDiagrams == [7] && requests.count == 1)
+        #expect(storage.attribute(.mathPicture, at: 32, effectiveRange: nil) != nil)
     }
 
     /// Turning the readable column on or off re-fits pictures to the new text width at once: a wide
@@ -367,25 +380,20 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
             view.readableWidth = false
         }
         func fittedWidth() -> CGFloat? {
-            var width: CGFloat?
-            let storage = view.textStorage!
-            storage.enumerateAttribute(.inlineImage, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
-                if let image = value as? InlineImage { width = image.size.width }
-            }
-            return width
+            (view.textStorage!.attribute(.mathPicture, at: 7, effectiveRange: nil) as? MathPicture)?.size.width
         }
         let wide = try #require(fittedWidth())
         view.readableWidth = true
         let narrow = try #require(fittedWidth())
         #expect(narrow < wide - 100, "fitted \(wide) before, \(narrow) in the readable column")
-        #expect(narrow <= 720)
+        #expect(narrow == 680)
     }
 
     @Test func drawsMathUnlessTheCaretIsOnItsLine() async throws {
         let picture = MathPicture(image: NSImage.filled(with: .blue, size: NSSize(width: 100, height: 40)), size: NSSize(width: 100, height: 40), baseline: 30)
         var requests: [MathRequest] = []
-        // "intro\n" 0–5, "Say $x^2$ now\n" 6–19 (token 10–14), "$$\n" 20–22, "y\n" 23–24, "$$" 25–26, "\n" 27, "after" 28–32.
-        let inline = editor("intro\nSay $x^2$ now\n$$\ny\n$$\nafter", presentation: .inline, height: 300) { view in
+        // "intro\n" 0–5, "\n" 6, "Say $x^2$ now\n" 7–20 (token 11–15), "\n" 21, "$$\n" 22–24, "y\n" 25–26, "$$" 27–28, "\n" 29, "\n" 30, "after" 31–35.
+        let inline = editor("intro\n\nSay $x^2$ now\n\n$$\ny\n$$\n\nafter", presentation: .inline, height: 300) { view in
             view.mathRenderer = { request, completion in
                 requests.append(request)
                 DispatchQueue.main.async { completion(picture) }
@@ -394,50 +402,57 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
         #expect(inline.resolvedMath.isEmpty)
         #expect(requests.map(\.tex) == ["x^2", "y"] && requests.map(\.display) == [false, true] && requests.first?.fontSize == inline.style.body.pointSize)
         await eventually { inline.resolvedMath.count == 2 }
-        #expect(inline.resolvedMath == [10: 10, 20: 25])
-        #expect(!inline.markers.isHidden(10) && inline.markers.isHidden(11) && inline.markers.isHidden(14) && !inline.markers.isHidden(15))
-        #expect(inline.markers.isHidden(20) && inline.markers.isHidden(23) && !inline.markers.isHidden(25) && inline.markers.isHidden(26) && !inline.markers.isHidden(27))
+        #expect(inline.resolvedMath == [11: 11, 22: 27])
+        #expect(!inline.markers.isHidden(11) && inline.markers.isHidden(12) && inline.markers.isHidden(15) && !inline.markers.isHidden(16))
+        #expect(inline.markers.isHidden(22) && inline.markers.isHidden(25) && !inline.markers.isHidden(27) && inline.markers.isHidden(28) && !inline.markers.isHidden(29))
         let storage = inline.textStorage!
-        #expect((storage.attribute(.mathPicture, at: 10, effectiveRange: nil) as? MathPicture)?.size == NSSize(width: 100, height: 40))
-        #expect((storage.attribute(.paragraphStyle, at: 25, effectiveRange: nil) as? NSParagraphStyle)?.alignment == .center)
-        #expect(storage.attribute(.blockDecoration, at: 23, effectiveRange: nil) == nil)
+        #expect((storage.attribute(.mathPicture, at: 11, effectiveRange: nil) as? MathPicture)?.size == NSSize(width: 100, height: 40))
+        #expect((storage.attribute(.paragraphStyle, at: 27, effectiveRange: nil) as? NSParagraphStyle)?.alignment == .center)
+        #expect(storage.attribute(.blockDecoration, at: 25, effectiveRange: nil) == nil)
         layout(inline)
         let layoutManager = inline.layoutManager!
-        let anchor = layoutManager.glyphIndexForCharacter(at: 10)
+        let anchor = layoutManager.glyphIndexForCharacter(at: 11)
         #expect(layoutManager.propertyForGlyph(at: anchor) == .controlCharacter)
-        let box = layoutManager.boundingRect(forGlyphRange: NSRange(location: anchor, length: 1), in: inline.textContainer!)
-        let plain = layoutManager.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil).height
-        // The formula's line grows to hold 30 pt above the baseline and 10 below, plus a small gap.
-        #expect(box.width == 100 && box.height >= 40 && box.height < 40 + plain, "box \(box) for lines of \(plain)")
-        let block = layoutManager.lineFragmentRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: 25), effectiveRange: nil)
-        #expect(block.height >= 40 && block.height < 40 + plain, "block line \(block)")
-        let height = layoutManager.usedRect(for: inline.textContainer!).height
-        #expect(height >= 2 * plain + 80 && height < 4 * plain + 80, "height \(height)")
-        // The caret on the formula's line shows its TeX with the dollars hidden and no picture.
-        inline.setSelectedRange(NSRange(location: 8, length: 0))
-        #expect(inline.resolvedMath == [20: 25] && inline.markers.isHidden(10) && !inline.markers.isHidden(11))
-        #expect(storage.attribute(.mathPicture, at: 10, effectiveRange: nil) == nil)
+        let line = inline.style.pageLine(for: inline.style.body, lineHeight: inline.style.typography.lineHeight)
+        // The formula's line box grows to hold 30 pt above the baseline and 10 below, as the page's
+        // line holds a formula; a block of display math is as tall as its formula.
+        let box = layoutManager.lineFragmentUsedRect(forGlyphAt: anchor, effectiveRange: nil)
+        #expect(abs(box.height - (30 + 10)) < 0.01 && box.height > line.height)
+        let block = layoutManager.lineFragmentUsedRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: 27), effectiveRange: nil)
+        #expect(abs(block.height - 40) < 0.01, "block line \(block)")
+        // The caret on the formula's line shows its TeX and no picture.
+        inline.setSelectedRange(NSRange(location: 9, length: 0))
+        #expect(inline.resolvedMath == [22: 27])
+        #expect(storage.attribute(.mathPicture, at: 11, effectiveRange: nil) == nil)
         // Inside the block the whole block is source again (the raw look), and the other formula a picture.
-        inline.setSelectedRange(NSRange(location: 23, length: 0))
-        #expect(inline.revealed == NSRange(location: 20, length: 8) && inline.resolvedMath == [10: 10])
-        #expect(storage.attribute(.blockDecoration, at: 23, effectiveRange: nil) == nil)
-        #expect((storage.attribute(.font, at: 23, effectiveRange: nil) as? NSFont) == inline.style.regular)
-        #expect(storage.attribute(.mathPicture, at: 25, effectiveRange: nil) == nil)
+        inline.setSelectedRange(NSRange(location: 25, length: 0))
+        #expect(inline.revealed == NSRange(location: 22, length: 8) && inline.resolvedMath == [11: 11])
+        #expect(storage.attribute(.blockDecoration, at: 25, effectiveRange: nil) == nil)
+        #expect((storage.attribute(.font, at: 25, effectiveRange: nil) as? NSFont) == inline.style.regular)
+        #expect(storage.attribute(.mathPicture, at: 27, effectiveRange: nil) == nil)
         // Leaving brings both back from the cache.
-        inline.setSelectedRange(NSRange(location: 30, length: 0))
-        #expect(inline.resolvedMath == [10: 10, 20: 25] && requests.count == 2)
+        inline.setSelectedRange(NSRange(location: 33, length: 0))
+        #expect(inline.resolvedMath == [11: 11, 22: 27] && requests.count == 2)
     }
 
-    @Test func clickingATaskBoxTogglesIt() {
-        let inline = editor("- [ ] task\nend", presentation: .inline, caret: 12)
+    /// The page's checkbox is drawn left of the task's text, where no character is: a click on it
+    /// toggles the `[ ]` it stands for, undoably, and a click on the text beside it does not.
+    @Test func clickingATaskBoxTogglesIt() throws {
+        // "- [ ] task\n" 0–10, "\n" 11, "end" 12–14.
+        let inline = editor("- [ ] task\n\nend", presentation: .inline, caret: 13)
         let layoutManager = inline.layoutManager!
-        let middle = layoutManager.glyphIndexForCharacter(at: 3)
-        let cell = layoutManager.boundingRect(forGlyphRange: NSRange(location: middle, length: 1), in: inline.textContainer!)
-        let point = NSPoint(x: cell.midX + inline.textContainerOrigin.x, y: cell.midY + inline.textContainerOrigin.y)
+        layout(inline)
+        let marker = try #require(inline.textStorage!.attribute(.listMarker, at: 6, effectiveRange: nil) as? ListMarker)
+        let glyph = layoutManager.glyphIndexForCharacter(at: 6)
+        let fragment = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let box = InlineLayoutManager.taskBox(of: marker, columnLeft: fragment.minX + inline.textContainer!.lineFragmentPadding,
+                                              baseline: fragment.minY + layoutManager.location(forGlyphAt: glyph).y, style: inline.style)
+        let point = NSPoint(x: box.midX + inline.textContainerOrigin.x, y: box.midY + inline.textContainerOrigin.y)
         #expect(inline.taskBox(at: point) == NSRange(location: 2, length: 3))
+        #expect(inline.taskBox(at: NSPoint(x: point.x + 40, y: point.y)) == nil)
         inline.toggle(taskBox: NSRange(location: 2, length: 3))
         #expect(inline.string.hasPrefix("- [x] task"))
-        #expect(inline.selectedRange() == NSRange(location: 12, length: 0))
+        #expect(inline.selectedRange() == NSRange(location: 13, length: 0))
         #expect(inline.undoManager?.canUndo == true)
         inline.undoManager?.undo()
         #expect(inline.string.hasPrefix("- [ ] task"))
@@ -449,17 +464,17 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
     /// An image that is not next to the document is found in the attachments folder once the search is on.
     @Test func findsImagesInTheAttachmentsFolder() throws {
         try directory.file("attachments/file.png", png(.blue, width: 30, height: 10))
-        let inline = editor("![a](file.png)\nend", presentation: .inline, caret: 17) { view in
+        let inline = editor("![a](file.png)\n\nend", presentation: .inline, caret: 18) { view in
             view.baseURL = directory.url
         }
-        #expect((inline.textStorage!.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing == 0)
+        func picture() -> NSSize? { (inline.textStorage!.attribute(.mathPicture, at: 0, effectiveRange: nil) as? MathPicture)?.size }
+        #expect(picture() == nil)
         inline.attachmentSearch = AttachmentSearch(searchesParents: false)
         layout(inline)
-        #expect(inline.markers.isHidden(0))
-        #expect((inline.textStorage!.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing == 18)
+        #expect(inline.markers.isHidden(1) && picture() == NSSize(width: 30, height: 10))
         inline.attachmentSearch = .direct
         layout(inline)
-        #expect((inline.textStorage!.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing == 0)
+        #expect(picture() == nil)
     }
 
     /// A paragraph's picture stays under it while the caret is on its line, the source above it: it used
@@ -468,28 +483,31 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
     /// again with the caret on its line (another attachments folder): reading a file asks nothing of the web.
     @Test func aPictureStaysWhileTheCaretIsOnItsLine() throws {
         try directory.file("shot.png", png(.blue, width: 300, height: 200))
-        // "intro" 0–4, the image 7–23, "after" 26–30.
+        // "intro" 0–4, the image 7–23 and its line break 24, "after" 26–30.
         let inline = editor("intro\n\n![shot](shot.png)\n\nafter", presentation: .inline, caret: 28, height: 400) { view in
             view.baseURL = directory.url
         }
         let storage = inline.textStorage!
-        func picture() -> NSSize? { (storage.attribute(.inlineImage, at: 7, effectiveRange: nil) as? InlineImage)?.size }
+        /// The picture in the text, on the image's first character, or under its revealed source.
+        func inText() -> NSSize? { (storage.attribute(.mathPicture, at: 7, effectiveRange: nil) as? MathPicture)?.size }
+        func below() -> NSSize? { (storage.attribute(.inlineImage, at: 24, effectiveRange: nil) as? InlineImage)?.size }
         func height() -> CGFloat {
             layout(inline)
             return inline.layoutManager!.usedRect(for: inline.textContainer!).height
         }
-        #expect(picture() == NSSize(width: 300, height: 200))
+        #expect(inText() == NSSize(width: 300, height: 200) && below() == nil)
         let rendered = height()
         inline.setSelectedRange(NSRange(location: 9, length: 0))
         #expect(inline.revealed == NSRange(location: 7, length: 18))
         #expect((storage.attribute(.font, at: 9, effectiveRange: nil) as? NSFont) == inline.style.regular)
-        #expect(picture() == NSSize(width: 300, height: 200))
-        #expect(inline.resolvedImages == [7])
-        #expect(abs(height() - rendered) < 16, "the text went from \(rendered) to \(height()) points")
+        #expect(below() == NSSize(width: 300, height: 200) && inText() == nil)
+        // The source's line above the picture is all that comes on top.
+        #expect(abs(height() - rendered) < 32, "the text went from \(rendered) to \(height()) points")
         inline.attachmentSearch = AttachmentSearch(searchesParents: false)
-        #expect(picture() == NSSize(width: 300, height: 200))
+        #expect(below() == NSSize(width: 300, height: 200))
         inline.setSelectedRange(NSRange(location: 2, length: 0))
-        #expect(picture() == NSSize(width: 300, height: 200))
+        #expect(inText() == NSSize(width: 300, height: 200) && below() == nil)
+        #expect(inline.resolvedImages == [7])
     }
 
     /// The paragraph the caret is in asks for no picture: a destination being typed is not fetched
@@ -511,8 +529,10 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
         await eventually { inline.resolvedImages == [0] }
         #expect(inline.resolvedImages == [0] && requested == ["https://example.com/a.png"])
         inline.setSelectedRange(NSRange(location: 26, length: 0))
-        #expect(inline.resolvedImages == [0])
+        // The caret's paragraph keeps the picture it has, under its source.
+        #expect(inline.textStorage!.attribute(.inlineImage, at: 31, effectiveRange: nil) != nil)
         inline.insertText("b", replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(inline.textStorage!.attribute(.inlineImage, at: 32, effectiveRange: nil) == nil)
         #expect(inline.resolvedImages.isEmpty && requested.count == 1)
         inline.setSelectedRange(NSRange(location: (inline.string as NSString).length, length: 0))
         #expect(requested == ["https://example.com/a.png", "https://example.com/ab.png"])
@@ -520,36 +540,91 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
         #expect(inline.resolvedImages == [0])
     }
 
-    @Test func centersAReadableColumn() {
-        let inline = editor(sample, presentation: .inline, caret: 32)
-        #expect(inline.textContainerInset.width == 16)
+    /// Live Preview's text sits where the theme's page has it: the page's padding in a narrow view, the
+    /// page's column centered in a wide one, with the page's room above; the other looks keep 16 points.
+    @Test func textSitsInThePagesColumn() {
+        let inline = editor(sample, presentation: .inline, caret: 32, tracksWidth: true)
+        let padding = inline.textContainer!.lineFragmentPadding
+        #expect(inline.textContainerInset == NSSize(width: 16 - padding, height: 16))
         inline.setFrameSize(NSSize(width: 1000, height: 200))
-        #expect(inline.textContainerInset.width == 140)
+        #expect(inline.textContainerInset == NSSize(width: 160 - padding, height: 32))
+        #expect(inline.textContainer!.size.width == 680 + 2 * padding)
+        inline.theme = .github
+        #expect(inline.textContainerInset.width == 110 - padding)
         inline.readableWidth = false
-        #expect(inline.textContainerInset.width == 16)
+        #expect(inline.textContainerInset == NSSize(width: 16, height: 16))
         inline.readableWidth = true
-        #expect(inline.textContainerInset.width == 140)
+        #expect(inline.textContainerInset.width == 110 - padding)
         inline.presentation = .source
-        #expect(inline.textContainerInset.width == 16)
+        #expect(inline.textContainerInset == NSSize(width: 16, height: 16))
     }
 
-    @Test func tableColumnsLineUpWhileHidden() {
-        let text = "| a | **b** |\n|:--|--:|\n| cc | d |\nend"
-        let inline = editor(text, presentation: .inline, caret: 36)
-        let layoutManager = inline.layoutManager!
-        func x(_ index: Int) -> CGFloat { layoutManager.location(forGlyphAt: layoutManager.glyphIndexForCharacter(at: index)).x }
-        // The pipes after column 0 line up across rows, padded in points behind the shorter cell.
-        #expect(abs(x(4) - x(29)) < 1, "\(x(4)) vs \(x(29))")
-        let space = InlineStyle.width(of: " ", in: inline.style.body)
-        #expect(x(29) > x(28) && x(4) > x(3) + 2 * space)
-        // The delimiter row is hidden whole: only the container's padding remains.
-        #expect(width(inline, line: 1) <= 2 * inline.textContainer!.lineFragmentPadding + 0.5)
+    /// A table is the page's own, drawn by WebKit for the width its text has; the picture stands for
+    /// all of its lines, and the caret inside shows them as source.
+    @Test func tablesAreDrawnAsPictures() async throws {
+        let picture = NSImage.filled(with: .blue, size: NSSize(width: 120, height: 73))
+        var requests: [DiagramRequest] = []
+        // "intro\n\n" 0–6, "| a | b |\n" 7–16, "|---|---|\n" 17–26, "| 1 | 2 |\n" 27–36, "\n" 37, "end" 38–40.
+        let text = "intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nend"
+        let inline = editor(text, presentation: .inline, caret: 2) { view in
+            view.diagramRenderer = { request, completion in
+                requests.append(request)
+                completion(picture)
+            }
+        }
+        await eventually { inline.resolvedTables == [7] }
+        #expect(inline.resolvedTables == [7])
+        #expect(requests.map(\.kind) == [.table] && requests.first?.source == "| a | b |\n|---|---|\n| 1 | 2 |")
+        #expect(requests.first?.width == (inline.textContainer!.size.width - 2 * inline.textContainer!.lineFragmentPadding).rounded(.down))
+        // The picture rides on the last row's first character; everything else of the table is hidden.
+        #expect((inline.textStorage!.attribute(.mathPicture, at: 27, effectiveRange: nil) as? MathPicture)?.size == NSSize(width: 120, height: 73))
+        #expect(inline.markers.isHidden(7) && inline.markers.isHidden(16) && inline.markers.isHidden(28) && !inline.markers.isHidden(36))
+        layout(inline)
+        let anchor = inline.layoutManager!.glyphIndexForCharacter(at: 27)
+        #expect(inline.layoutManager!.lineFragmentUsedRect(forGlyphAt: anchor, effectiveRange: nil).height == 73)
+        inline.setSelectedRange(NSRange(location: 20, length: 0))
+        #expect(inline.revealed == NSRange(location: 7, length: 30) && inline.resolvedTables.isEmpty)
+        #expect(inline.textStorage!.attribute(.mathPicture, at: 27, effectiveRange: nil) == nil)
     }
 
-    @Test func plainClickOnALinkPlacesTheCaret() {
-        let inline = editor("[text](https://example.com) after", presentation: .inline, caret: 30)
+    /// A click on a rendered link follows it, as on the page, and leaves the caret where it is; a link
+    /// into the document finds its heading, or its footnote.
+    @Test func clickingALinkFollowsIt() {
+        let inline = editor("[text](https://example.com) after[^n]\n\n## Far heading\n\n[^n]: note", presentation: .inline, caret: 30)
+        var opened: [URL] = []
+        inline.opensLink = { opened.append($0) }
         inline.clicked(onLink: "https://example.com", at: 3)
-        #expect(inline.selectedRange() == NSRange(location: 3, length: 0))
-        #expect(inline.revealed == NSRange(location: 0, length: 33))
+        #expect(opened == [URL(string: "https://example.com")!])
+        #expect(inline.selectedRange() == NSRange(location: 30, length: 0))
+        #expect(inline.line(ofAnchor: "far-heading") == 2 && inline.line(ofAnchor: "fn-n") == 4 && inline.line(ofAnchor: "fnref-n") == 0)
+        #expect(inline.line(ofAnchor: "nowhere") == nil)
+        inline.clicked(onLink: "#far-heading", at: 3)
+        #expect(opened.count == 1)
+    }
+
+    /// With line numbers Live Preview has no gutter of its own: the numbers stand where the page has
+    /// them, in the text's left margin, and the lines start where the page's do, its gutter's 4.5 em in.
+    @Test func lineNumbersStandInThePagesMargin() throws {
+        let scrollView = MarkdownTextView.makeScrollView()
+        scrollView.frame = NSRect(x: 0, y: 0, width: 900, height: 400)
+        let view = try #require(scrollView.documentView as? ThemedTextView)
+        view.theme = .github
+        view.string = "# Title\n\ntext"
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        view.showsLineNumbers = true
+        scrollView.tile()
+        #expect(scrollView.rulersVisible)
+        view.presentation = .inline
+        scrollView.tile()
+        #expect(!scrollView.rulersVisible)
+        view.layoutManager?.ensureLayout(for: view.textContainer!)
+        let column = InlineLayout.column(viewWidth: view.bounds.width, typography: Theme.github.typography, scale: 1, lineNumbers: true)
+        let glyph = view.layoutManager!.glyphIndexForCharacter(at: 9)
+        let fragment = view.layoutManager!.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let left = view.textContainerOrigin.x + fragment.minX + view.textContainer!.lineFragmentPadding
+        #expect(abs(left - column.x) < 0.01 && abs(fragment.width - 2 * view.textContainer!.lineFragmentPadding - column.width) < 0.01)
+        #expect(view.textStorage?.attribute(.lineNumber, at: 9, effectiveRange: nil) as? LineNumber == LineNumber(3))
+        view.showsLineNumbers = false
+        #expect(view.textStorage?.attribute(.lineNumber, at: 9, effectiveRange: nil) == nil && (view.textContainer as? PageTextContainer)?.leading == 0)
     }
 }

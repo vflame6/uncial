@@ -1,16 +1,17 @@
 import SwiftUI
 import UncialCore
 
-/// General tab: appearance, theme, Quick Look extension, default app, command line tool, attachments, remote content. Also shown in the Welcome window.
+/// General tab: appearance, theme, custom CSS, Quick Look extension, default app, command line tool, attachments, remote content. Also shown in the Welcome window.
 struct GeneralSettingsView: View {
     @Bindable var settings: AppSettings
     var quickLook: QuickLookExtensionManager
     var defaultApp: DefaultAppManager
     var commandLine: CommandLineToolManager
+    @State private var isEditingCustomCSS = false
 
     var body: some View {
         Form {
-            Section("Appearance") {
+            Section {
                 Picker("Appearance", selection: $settings.appearance) {
                     ForEach(Appearance.allCases) { appearance in
                         Text(appearance.title).tag(appearance)
@@ -22,6 +23,16 @@ struct GeneralSettingsView: View {
                         Text(theme.title).tag(theme)
                     }
                 }
+                LabeledContent {
+                    Button("Edit…") { isEditingCustomCSS = true }
+                } label: {
+                    Text("Custom CSS")
+                    Text(Self.customCSSStatus(settings.customCSS))
+                }
+            } header: {
+                Text("Appearance")
+            } footer: {
+                Text("Custom CSS is added after the theme’s styles in windows, exports and Quick Look. Live Preview does not read it.")
             }
 
             Section {
@@ -118,6 +129,9 @@ struct GeneralSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $isEditingCustomCSS) {
+            CustomCSSEditor(css: $settings.customCSS)
+        }
         .task {
             await quickLook.refresh()
             await defaultApp.refresh()
@@ -127,18 +141,18 @@ struct GeneralSettingsView: View {
 
     private var quickLookStatusText: String {
         switch quickLook.state {
-        case .enabled: "Enabled. Finder previews and thumbnails render Markdown."
-        case .disabled: "Disabled"
-        case .unregistered: "Not installed"
-        case .unknown: "Status unknown"
+        case .enabled: String(localized: "Enabled. Finder previews and thumbnails render Markdown.")
+        case .disabled: String(localized: "Disabled")
+        case .unregistered: String(localized: "Not installed")
+        case .unknown: String(localized: "Status unknown")
         }
     }
 
     private var defaultAppStatusText: String {
         switch defaultApp.isDefault {
-        case .some(true): "Uncial is the default app for Markdown files"
-        case .some(false): "Default app: \(defaultApp.currentDefaultName ?? "none")"
-        case .none: "Checking…"
+        case .some(true): String(localized: "Uncial is the default app for Markdown files")
+        case .some(false): String(localized: "Default app: \(defaultApp.currentDefaultName ?? String(localized: "none"))")
+        case .none: String(localized: "Checking…")
         }
     }
 
@@ -159,42 +173,48 @@ struct GeneralSettingsView: View {
         }
     }
 
+    /// The Custom CSS row's status: how much the user's stylesheet holds.
+    static func customCSSStatus(_ css: String) -> String {
+        let lines = css.split(whereSeparator: \.isNewline).filter { !$0.allSatisfy(\.isWhitespace) }.count
+        return lines == 0 ? String(localized: "None") : lines == 1 ? String(localized: "1 line") : String(localized: "\(lines) lines")
+    }
+
     /// The Command Line row's status for `state`.
     static func commandLineStatus(_ state: CommandLineToolState, translocated: Bool) -> String {
         switch state {
-        case .installed(let folder): "Installed in \(folder)"
-        case .homebrew: "Installed by Homebrew"
-        case .otherCopy(let app): "Opens another copy of Uncial: \(app)"
-        case .taken(let path): "\(path) belongs to another program"
-        case .notInstalled where translocated: "Move Uncial to the Applications folder first"
-        case .notInstalled: "Not installed"
+        case .installed(let folder): String(localized: "Installed in \(folder)")
+        case .homebrew: String(localized: "Installed by Homebrew")
+        case .otherCopy(let app): String(localized: "Opens another copy of Uncial: \(app)")
+        case .taken(let path): String(localized: "\(path) belongs to another program")
+        case .notInstalled where translocated: String(localized: "Move Uncial to the Applications folder first")
+        case .notInstalled: String(localized: "Not installed")
         }
     }
 
     /// The Attachments footer: where a missing file is looked for and where pasted files go, for the chosen settings.
     static func attachmentsFooter(for search: AttachmentSearch, destination: AttachmentImporter.Destination) -> String {
         let name = search.directoryName.isEmpty ? nil : "“\(search.directoryName)”"
-        let limit = search.boundary == .home ? "your home folder" : "the root of the disk"
+        let limit = search.boundary == .home ? String(localized: "your home folder") : String(localized: "the root of the disk")
         let lookup = switch (name, search.searchesParents) {
         case (let name?, true):
-            "A missing image or linked file is looked for in the \(name) folder next to the document, then in the folders above it and their \(name) folders, up to \(limit)."
+            String(localized: "A missing image or linked file is looked for in the \(name) folder next to the document, then in the folders above it and their \(name) folders, up to \(limit).")
         case (let name?, false):
-            "A missing image or linked file is looked for in the \(name) folder next to the document."
+            String(localized: "A missing image or linked file is looked for in the \(name) folder next to the document.")
         case (nil, true):
-            "A missing image or linked file is looked for in the folders above the document, up to \(limit)."
+            String(localized: "A missing image or linked file is looked for in the folders above the document, up to \(limit).")
         case (nil, false):
-            "A missing image or linked file is not looked for elsewhere."
+            String(localized: "A missing image or linked file is not looked for elsewhere.")
         }
         // `AttachmentImporter` links a file the document reaches where it is and copies only the others.
         let others = switch (name, destination) {
         case (let name?, .nearestAttachmentsFolder) where search.searchesParents:
-            "other files and pictures go to the first \(name) folder found above the document, or to one created next to it."
+            String(localized: "other files and pictures go to the first \(name) folder found above the document, or to one created next to it.")
         case (let name?, .attachmentsFolder), (let name?, .nearestAttachmentsFolder):
-            "other files and pictures go to the \(name) folder next to the document, created as needed."
+            String(localized: "other files and pictures go to the \(name) folder next to the document, created as needed.")
         case (nil, _), (_, .documentFolder):
-            "other files and pictures go next to the document."
+            String(localized: "other files and pictures go next to the document.")
         }
-        return lookup + " Pasted or dropped files the document already reaches, such as those in its folder and other notes, are linked where they are; " + others
+        return String(localized: "\(lookup) Pasted or dropped files the document already reaches, such as those in its folder and other notes, are linked where they are; \(others)")
     }
 }
 

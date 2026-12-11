@@ -36,6 +36,23 @@ import UncialCore
         #expect(!html.contains("-apple-system-") && html.contains("--system-label: rgba("))
     }
 
+    /// The user's stylesheet goes out with the page, as the window shows it: in the HTML file's styles,
+    /// and applied to what the PDF prints.
+    @Test func exportsCarryTheCustomStylesheet() async throws {
+        var styled = snapshot("# Title\n\nBody words.")
+        styled.customCSS = "h1 { display: none; }"
+        let page = folder.appendingPathComponent("styled.html")
+        try await DocumentExporter.write(styled, as: .html, to: page)
+        let html = try String(contentsOf: page, encoding: .utf8)
+        #expect(try #require(html.range(of: "h1 { display: none; }")).lowerBound < (try #require(html.range(of: "</style>"))).lowerBound)
+        let paper = folder.appendingPathComponent("styled.pdf")
+        try await DocumentExporter.write(styled, as: .pdf, to: paper)
+        let text = try #require(PDFDocument(url: paper)?.string)
+        #expect(text.contains("Body words.") && !text.contains("Title"))
+        let model = DocumentViewModel(fileURL: folder.appendingPathComponent("note.md"), initialText: "saved", starts: false)
+        #expect(ExportSnapshot(model: model, customCSS: "p { color: red; }").customCSS == "p { color: red; }")
+    }
+
     /// A diagram only mermaid.js draws goes out as a picture, light and dark, not as its source.
     @Test func exportsDiagramsOnlyMermaidJSDraws() async throws {
         let url = folder.appendingPathComponent("pie.html")

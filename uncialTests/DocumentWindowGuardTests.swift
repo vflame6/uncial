@@ -60,6 +60,198 @@ import WebKit
         found?.performClick(nil)
     }
 
+    /// File ▸ New: the untitled document it opens, once its window has its guard.
+    private func openUntitled() async throws -> (window: NSWindow, guardian: DocumentWindowGuard, scratch: URL) {
+        RecentDocuments.suppress()
+        let before = Set(NSDocumentController.shared.documents.map(ObjectIdentifier.init))
+        NewDocumentCommand.run()
+        for _ in 0..<60 {
+            if let document = NSDocumentController.shared.documents.first(where: { !before.contains(ObjectIdentifier($0)) }),
+               let scratch = document.fileURL, let window = document.windowControllers.first?.window,
+               let guardian = DocumentWindowGuard.installed(on: window), guardian.model != nil {
+                return (window, guardian, scratch)
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        Issue.record("File ▸ New opened no window")
+        throw CancellationError()
+    }
+
+    /// Answers the question where an untitled document is saved, in the save panel's place, for the
+    /// length of `body`; `asked` counts the questions.
+    private func answeringWhere<T>(with answer: @escaping @MainActor (Int) -> URL?, _ body: (_ asked: () -> Int) async throws -> T) async rethrows -> T {
+        let kept = DocumentWindowGuard.chooseLocation
+        defer { DocumentWindowGuard.chooseLocation = kept }
+        let count = QuestionCount()
+        DocumentWindowGuard.chooseLocation = { _ in
+            count.value += 1
+            return answer(count.value)
+        }
+        return try await body { count.value }
+    }
+
+    private func exists(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
+    }
+
+    /// File ▸ New opens an empty window called Untitled with the editor in it, at once and without
+    /// asking for a place. While it is empty there is nothing to lose: it closes without a question,
+    /// and its scratch file goes with it, out of Open Recent and the window places too.
+    @Test func newOpensAnUntitledWindowThatClosesQuietlyWhileEmpty() async throws {
+        let recent = NSDocumentController.shared.recentDocumentURLs
+        let (window, guardian, scratch) = try await openUntitled()
+        let model = try #require(guardian.model)
+        await eventually { window.title == "Untitled" }
+        #expect(window.title == "Untitled" && window.representedURL == nil && !window.isRestorable)
+        #expect(model.isUntitled && model.text.isEmpty && UntitledDocuments.shared.holds(scratch) && exists(scratch))
+        #expect(!model.needsSavePrompt && !window.isDocumentEdited)
+        func textViews(in view: NSView?) -> Int {
+            guard let view else { return 0 }
+            return (view is NSTextView ? 1 : 0) + view.subviews.map(textViews).reduce(0, +)
+        }
+        await eventually { textViews(in: window.contentView) > 0 }
+        #expect(textViews(in: window.contentView) > 0, "a new document opens with no editor")
+        #expect(RecentDocumentsMenu.listed([scratch]).isEmpty)
+        window.performClose(nil)
+        try await settle()
+        #expect(!window.isVisible && window.attachedSheet == nil)
+        #expect(!exists(scratch.deletingLastPathComponent()))
+        #expect(NSDocumentController.shared.recentDocumentURLs == recent)
+        #expect(DocumentWindowGuard.frames.ownFrame(for: scratch) == nil)
+    }
+
+    /// An untitled document with text asks before its window closes, with automatic saving too: nothing
+    /// has written it anywhere. Save asks where; Cancel there keeps the window, the text and the
+    /// untitled document as they were. Save again, with a place chosen, writes the text there, closes
+    /// the window and drops the scratch file.
+    @Test(arguments: [false, true])
+    func anEditedUntitledWindowAsksAndSavesWhereChosen(autosaves: Bool) async throws {
+        let (window, guardian, scratch) = try await openUntitled()
+        let model = try #require(guardian.model)
+        model.autosaves = autosaves
+        model.updateText("typed")
+        try await settle()
+        #expect(window.isDocumentEdited && window.subtitle == "Edited")
+        #expect(DocumentWindowGuard.needingReview.contains { $0 === guardian })
+        let place = directory.url(UUID().uuidString + "/typed.md")
+        try FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try await answeringWhere(with: { $0 == 1 ? nil : place }) { asked in
+            window.performClose(nil)
+            try await settle()
+            #expect(window.attachedSheet != nil)
+            try click("Save", onSheetOf: window)
+            await eventually { asked() == 1 }
+            try await settle()
+            #expect(asked() == 1)
+            #expect(window.isVisible && model.isUntitled && model.text == "typed" && model.needsSavePrompt)
+            #expect(exists(scratch) && !exists(place))
+            try await waitForSheetToGo(on: window)
+
+            window.performClose(nil)
+            try await settle()
+            try click("Save", onSheetOf: window)
+            await eventually { !window.isVisible }
+            #expect(asked() == 2)
+            #expect(!window.isVisible)
+            #expect(try contents(of: place) == "typed")
+            #expect(!exists(scratch.deletingLastPathComponent()))
+        }
+    }
+
+    /// Don't Save gives an untitled document up: the window closes, the scratch file goes, and nothing
+    /// was written anywhere. The quit review asks about it like the window's close button does.
+    @Test func dontSaveGivesAnUntitledDocumentUp() async throws {
+        let (window, guardian, scratch) = try await openUntitled()
+        try #require(guardian.model).updateText("given up")
+        try await settle()
+        try await answeringWhere(with: { _ in nil }) { asked in
+            let review = Task { await DocumentWindowGuard.review(DocumentWindowGuard.needingReview) }
+            try await settle()
+            #expect(window.attachedSheet != nil)
+            try click("Cancel", onSheetOf: window)
+            #expect(await review.value == false)
+            try await waitForSheetToGo(on: window)
+            #expect(window.isVisible && exists(scratch))
+
+            window.performClose(nil)
+            try await settle()
+            try click("Don't Save", onSheetOf: window)
+            await eventually { !window.isVisible }
+            #expect(!window.isVisible && asked() == 0)
+            #expect(!exists(scratch.deletingLastPathComponent()))
+        }
+    }
+
+    /// File ▸ Save in an untitled window asks where, and from then on the window is that file's: its
+    /// title, its document, no question when it is saved again or closed. The file lands in Open Recent.
+    @Test func afterItsFirstSaveTheWindowIsTheFiles() async throws {
+        let (window, guardian, scratch) = try await openUntitled()
+        let model = try #require(guardian.model)
+        model.updateText("# First")
+        let place = directory.url(UUID().uuidString + "/first.md")
+        try FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try await answeringWhere(with: { _ in place }) { asked in
+            guardian.save()
+            await eventually { !model.isUntitled }
+            #expect(asked() == 1)
+            #expect(try contents(of: place) == "# First")
+            #expect(!exists(scratch.deletingLastPathComponent()))
+            let document = try #require(window.windowController?.document as? NSDocument)
+            #expect(document.fileURL?.standardizedFileURL == place.standardizedFileURL)
+            await eventually { window.title.hasPrefix("first") && !window.isDocumentEdited && window.subtitle == "" }
+            #expect(window.title.hasPrefix("first"), "the window is still called “\(window.title)”")
+            #expect(window.representedURL != nil && window.isRestorable)
+            #expect(!window.isDocumentEdited && window.subtitle == "")
+            #expect(model.fileURL?.standardizedFileURL == place.standardizedFileURL && model.title == "first.md")
+
+            model.updateText("# First\n\nMore")
+            guardian.save()
+            #expect(try contents(of: place) == "# First\n\nMore")
+            #expect(asked() == 1)
+            // SwiftUI builds the view again for the document's new URL; the model stays where it is.
+            try await settle()
+            #expect(guardian.model === model && model.fileURL?.standardizedFileURL == place.standardizedFileURL)
+            window.performClose(nil)
+            try await settle()
+            #expect(!window.isVisible && window.attachedSheet == nil && asked() == 1)
+            #expect(try contents(of: place) == "# First\n\nMore")
+        }
+    }
+
+    /// The question itself: a save panel on a sheet over the window, offering `Untitled.md` as a
+    /// Markdown file. Cancel there leaves the document untitled; a second ⌘S behind the panel asks
+    /// nothing more.
+    @Test func theFirstSaveAsksOnASavePanel() async throws {
+        let panel = NewDocumentCommand.makeLocationPanel()
+        #expect(panel.nameFieldStringValue == "Untitled.md" && panel.canCreateDirectories)
+        #expect(panel.allowedContentTypes == [.markdown, .markdownVariant])
+
+        let (window, guardian, scratch) = try await openUntitled()
+        let model = try #require(guardian.model)
+        model.updateText("typed")
+        guardian.save()
+        await eventually { window.attachedSheet is NSSavePanel }
+        let sheet = try #require(window.attachedSheet as? NSSavePanel)
+        #expect(sheet.nameFieldStringValue == "Untitled.md")
+        guardian.save()
+        try await settle()
+        #expect(window.attachedSheet === sheet)
+        sheet.cancel(nil)
+        try await waitForSheetToGo(on: window)
+        // No second question comes up for the ⌘S behind the panel.
+        try await settle()
+        #expect(window.attachedSheet == nil)
+        #expect(model.isUntitled && model.text == "typed" && exists(scratch))
+        // The panel's Save cannot be pressed from a test: `ok(_:)` on the panel (its view is another
+        // process's) never came back to the test's task, the host hung and once crashed later. The
+        // tests above answer in the panel's place.
+        window.performClose(nil)
+        try await settle()
+        try click("Don't Save", onSheetOf: window)
+        await eventually { !window.isVisible }
+        #expect(!window.isVisible && !exists(scratch.deletingLastPathComponent()))
+    }
+
     @Test func mapsAlertButtonsToChoices() {
         #expect(UnsavedChangesAlert.choice(for: .alertFirstButtonReturn) == .save)
         #expect(UnsavedChangesAlert.choice(for: .alertSecondButtonReturn) == .cancel)
@@ -454,4 +646,10 @@ import WebKit
         try await settle()
         #expect(window.isVisible == false)
     }
+}
+
+/// How often a test's stand-in for the save panel was asked.
+@MainActor
+private final class QuestionCount {
+    var value = 0
 }

@@ -15,6 +15,7 @@ final class AppSettings {
         static let autoPairing = "autoPairing"
         static let continueLists = "continueLists"
         static let showStatusBar = "showStatusBar"
+        static let showOutline = "showOutline"
         static let readableLineWidth = "readableLineWidth"
         static let autosave = "autosave"
         static let externalChangePolicy = "externalChangePolicy"
@@ -24,6 +25,7 @@ final class AppSettings {
         static let attachmentSearchBoundary = "attachmentSearchBoundary"
         static let attachmentDestination = "attachmentDestination"
         static let exportFormat = "exportFormat"
+        static let customCSS = "customCSS"
         static let splitRatio = "splitRatio"
         static let textSize = "textSize"
         static let hasCompletedFirstRun = "hasCompletedFirstRun"
@@ -69,6 +71,12 @@ final class AppSettings {
 
     var showStatusBar: Bool {
         didSet { defaults.set(showStatusBar, forKey: Key.showStatusBar) }
+    }
+
+    /// Show the document's headings in a column at the window's leading edge (View ▸ Show Outline),
+    /// in every window.
+    var showOutline: Bool {
+        didSet { defaults.set(showOutline, forKey: Key.showOutline) }
     }
 
     var readableLineWidth: Bool {
@@ -119,6 +127,15 @@ final class AppSettings {
     /// Where a file pasted or dropped into the editor is put (`AttachmentImporter.Destination`).
     var attachmentDestination: AttachmentImporter.Destination {
         didSet { defaults.set(attachmentDestination.rawValue, forKey: Key.attachmentDestination) }
+    }
+
+    /// The user's own stylesheet, added after the theme's rules in windows, exports and Quick Look
+    /// (shared with the extension); empty for none. Live Preview does not read it.
+    var customCSS: String {
+        didSet {
+            defaults.set(customCSS, forKey: Key.customCSS)
+            publishShared()
+        }
     }
 
     /// The format File ▸ Export… offers first: the one chosen last.
@@ -184,6 +201,7 @@ final class AppSettings {
         autoPairing = defaults.object(forKey: Key.autoPairing) == nil ? true : defaults.bool(forKey: Key.autoPairing)
         continueLists = defaults.object(forKey: Key.continueLists) == nil ? true : defaults.bool(forKey: Key.continueLists)
         showStatusBar = defaults.bool(forKey: Key.showStatusBar)
+        showOutline = defaults.bool(forKey: Key.showOutline)
         readableLineWidth = defaults.object(forKey: Key.readableLineWidth) == nil ? true : defaults.bool(forKey: Key.readableLineWidth)
         autosave = defaults.bool(forKey: Key.autosave)
         externalChangePolicy = ExternalChangePolicy(rawValue: defaults.string(forKey: Key.externalChangePolicy) ?? "") ?? .ask
@@ -193,6 +211,7 @@ final class AppSettings {
         attachmentSearchBoundary = AttachmentSearch.Boundary(rawValue: defaults.string(forKey: Key.attachmentSearchBoundary) ?? "") ?? .home
         attachmentDestination = AttachmentImporter.Destination(rawValue: defaults.string(forKey: Key.attachmentDestination) ?? "") ?? .attachmentsFolder
         exportFormat = ExportFormat(rawValue: defaults.string(forKey: Key.exportFormat) ?? "") ?? .pdf
+        customCSS = defaults.string(forKey: Key.customCSS) ?? ""
         splitRatio = SplitLayout.clamp(defaults.object(forKey: Key.splitRatio) as? Double ?? SplitLayout.defaultRatio)
         let storedSize = defaults.integer(forKey: Key.textSize)
         textSize = storedSize == 0 ? nil : min(max(storedSize, Self.textSizeRange.lowerBound), Self.textSizeRange.upperBound)
@@ -204,11 +223,11 @@ final class AppSettings {
         defaults.set(true, forKey: Key.hasCompletedFirstRun)
     }
 
-    /// Hands the theme, the remote-content choice and the appearance to the Quick Look extension through
-    /// the App Group container. Best effort; only the real app instance does it (tests pass `applyAppearance: false`).
+    /// Hands the theme, the remote-content choice, the appearance and the custom stylesheet to the Quick
+    /// Look extension through the App Group container. Best effort; only the real app instance does it (tests pass `applyAppearance: false`).
     func publishShared() {
         guard appliesAppearance, let directory = SharedSettings.containerURL() else { return }
-        try? SharedSettings.write(theme: theme, remoteContent: loadRemoteContent, appearance: appearance.pageAppearance, to: directory)
+        try? SharedSettings.write(theme: theme, remoteContent: loadRemoteContent, appearance: appearance.pageAppearance, customCSS: customCSS, to: directory)
     }
 
     /// Re-themes every window. WKWebView follows its effective appearance, so rendered
@@ -222,8 +241,8 @@ final class AppSettings {
 extension AttachmentSearch.Boundary {
     var title: String {
         switch self {
-        case .home: "Home folder"
-        case .root: "System root"
+        case .home: String(localized: "Home folder")
+        case .root: String(localized: "System root")
         }
     }
 }
@@ -231,9 +250,9 @@ extension AttachmentSearch.Boundary {
 extension AttachmentImporter.Destination {
     var title: String {
         switch self {
-        case .attachmentsFolder: "Attachments folder next to the document"
-        case .nearestAttachmentsFolder: "First attachments folder found above"
-        case .documentFolder: "The document's folder"
+        case .attachmentsFolder: String(localized: "Attachments folder next to the document")
+        case .nearestAttachmentsFolder: String(localized: "First attachments folder found above")
+        case .documentFolder: String(localized: "The document's folder")
         }
     }
 }

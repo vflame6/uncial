@@ -24,6 +24,28 @@ struct EditorStyle {
     let typography: PageTypography
     /// The rendered look's text font: the system font at the theme's body size, scaled like the mono font.
     let body: NSFont
+    /// The rendered look's colors: the page's own.
+    let page: PageColors
+
+    /// The colors of the rendered page, by the stylesheet's variable: `--fg`, `--heading`, `--muted`,
+    /// `--accent`, `--border`, `--border-muted`, `--code-bg`, `--code-fg` (nil where the sheet says
+    /// `currentColor`), `--row-alt`, `--quote-border` and `--mark`. The macOS theme's are the system
+    /// colors its sheet names (`SystemColorResolver`), which follow the appearance on their own.
+    struct PageColors {
+        let foreground: NSColor
+        let heading: NSColor
+        let muted: NSColor
+        let accent: NSColor
+        let border: NSColor
+        let borderMuted: NSColor
+        let codeBackground: NSColor
+        let codeForeground: NSColor?
+        let rowAlt: NSColor
+        let quoteBorder: NSColor
+        let mark: NSColor
+        /// `strong` text's color where the theme gives it one.
+        let strong: NSColor?
+    }
 
     init(theme: Theme, isDark: Bool, size: CGFloat = 13) {
         self.theme = theme
@@ -42,6 +64,33 @@ struct EditorStyle {
         bold = NSFont.monospacedSystemFont(ofSize: size, weight: .bold)
         italic = NSFontManager.shared.convert(regular, toHaveTrait: .italicFontMask)
         body = NSFont.systemFont(ofSize: CGFloat(typography.bodySize) * size / 13)
+        if let colors, let palette = theme.pagePalette.map({ isDark ? $0.dark : $0.light }) {
+            let heading = NSColor(rgb: palette.heading)
+            page = PageColors(foreground: NSColor(rgb: colors.foreground), heading: heading, muted: NSColor(rgb: colors.muted),
+                              accent: NSColor(rgb: colors.accent), border: NSColor(rgb: palette.border), borderMuted: NSColor(rgb: palette.borderMuted),
+                              codeBackground: NSColor(rgb: palette.codeBackground), codeForeground: palette.codeForeground.map { NSColor(rgb: $0) },
+                              rowAlt: NSColor(rgb: palette.rowAlt), quoteBorder: NSColor(rgb: palette.quoteBorder),
+                              mark: NSColor(rgb: palette.mark).withAlphaComponent(CGFloat(palette.markAlpha)),
+                              strong: typography.strongTakesHeadingColor ? heading : nil)
+        } else {
+            // `--code-bg: color-mix(in srgb, -apple-system-label 6%, transparent)`, 10% when dark: the
+            // label's own alpha times that share.
+            let label = Self.resolved(.labelColor, isDark: isDark)
+            page = PageColors(foreground: .labelColor, heading: .labelColor, muted: .secondaryLabelColor, accent: .systemBlue,
+                              border: .separatorColor, borderMuted: .gridColor,
+                              codeBackground: label.withAlphaComponent(label.alphaComponent * (isDark ? 0.10 : 0.06)), codeForeground: nil,
+                              rowAlt: NSColor.alternatingContentBackgroundColors[1], quoteBorder: .quaternaryLabelColor, mark: .findHighlightColor,
+                              strong: nil)
+        }
+    }
+
+    /// `color` as the appearance draws it, in sRGB.
+    static func resolved(_ color: NSColor, isDark: Bool) -> NSColor {
+        var resolved = color
+        NSAppearance(named: isDark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            resolved = color.usingColorSpace(.sRGB) ?? color
+        }
+        return resolved
     }
 
     var scale: CGFloat { size / 13 }
@@ -93,7 +142,7 @@ struct EditorStyle {
 
     /// The rendered look's base: body font, text color, the page's line height.
     var renderedAttributes: [NSAttributedString.Key: Any] {
-        [.font: body, .foregroundColor: foreground, .paragraphStyle: paragraphStyle(for: body, lineHeight: typography.lineHeight).copy() as! NSParagraphStyle]
+        [.font: body, .foregroundColor: page.foreground, .paragraphStyle: paragraphStyle(for: body, lineHeight: typography.lineHeight).copy() as! NSParagraphStyle]
     }
 
     /// A heading in the rendered look: the theme's size, semibold, bold for h1 and h2 where the page has them bold.
@@ -117,6 +166,27 @@ struct EditorStyle {
 
     private static let measure = NSLayoutManager()
 
+    /// The line box CSS gives a line set in `font` with a `line-height` of `lineHeight`: that many
+    /// times the font's size, with the font's ascent and descent centered in it (CoreText's, which
+    /// WebKit takes as they are: measured 2026-12-11, a 15 px body line's baseline is 16.91 px under
+    /// its top, a 22 px bold heading's 22.06).
+    func pageLine(for font: NSFont, lineHeight: Double) -> PageLine {
+        let height = font.pointSize * CGFloat(lineHeight)
+        let ascent = CTFontGetAscent(font)
+        return PageLine(height: height, baseline: (height - ascent - CTFontGetDescent(font)) / 2 + ascent)
+    }
+
+    /// The caret's line in Live Preview: the source font centered in a line box `height` tall.
+    func revealedLine(height: CGFloat) -> PageLine {
+        let ascent = CTFontGetAscent(regular)
+        return PageLine(height: height, baseline: (height - ascent - CTFontGetDescent(regular)) / 2 + ascent)
+    }
+
+    /// The line height the text system gives `font` by itself.
+    func naturalLineHeight(of font: NSFont) -> CGFloat {
+        Self.measure.defaultLineHeight(for: font)
+    }
+
     /// The caret's lines in Live Preview: the source font at the page's line height, the text centered
     /// in its line (half the extra room above it through `lineHeightMultiple`, half below through
     /// `lineSpacing`), so a revealed paragraph that wraps or a revealed block keeps the page's rhythm.
@@ -135,11 +205,18 @@ struct EditorStyle {
         return style
     }
 
-    /// A superscript (or subscript) inside rendered text: 70% of the font it sits in, raised (or lowered).
-    func scriptAttributes(within font: NSFont, lowered: Bool = false) -> [NSAttributedString.Key: Any] {
-        let size = (font.pointSize * 0.7).rounded()
-        let offset = (font.pointSize * (lowered ? -0.15 : 0.3)).rounded()
-        return [.font: NSFont.systemFont(ofSize: size, weight: .semibold), .baselineOffset: offset]
+    /// `<sup>` and `<sub>` text inside rendered text: the font it stands in at `font-size: smaller`,
+    /// which WebKit takes as that size over 1.2.
+    func scriptFont(within font: NSFont) -> NSFont {
+        font.withSize(font.pointSize / 1.2)
+    }
+
+    /// How far above the baseline of the text it stands in the page sets `vertical-align: super` text
+    /// (WebKit: a third of that text's size and a pixel), or, negative, how far under it `sub` text (a
+    /// fifth and a pixel). A footnote's number is raised the same way.
+    func scriptShift(within font: NSFont, lowered: Bool = false) -> CGFloat {
+        let pixels = font.pointSize / scale
+        return lowered ? -(pixels / 5 + 1) * scale : (pixels / 3 + 1) * scale
     }
 }
 

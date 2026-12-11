@@ -52,6 +52,38 @@ import WebKit
         #expect(tails == 1)
     }
 
+    /// The user's stylesheet styles the window's page, after the theme's rules, and a change of it loads
+    /// the page again with the body it has.
+    @Test func pageTakesTheCustomStylesheet() async throws {
+        let (webView, coordinator) = preview()
+        let color = "document.getElementById('p') ? getComputedStyle(document.getElementById('p')).color + ' ' + document.getElementById('p').innerText : ''"
+        coordinator.show(body: "<p id=\"p\">one</p>", title: "t", theme: .github, baseURL: nil, remoteContent: true, customCSS: "#p { color: rgb(1, 2, 3); }")
+        #expect(try await answer(of: color, in: webView) == "rgb(1, 2, 3) one")
+        coordinator.show(body: "<p id=\"p\">two</p>", title: "t", theme: .github, baseURL: nil, remoteContent: true, customCSS: "#p { color: rgb(4, 5, 6); }")
+        #expect(try await answer(of: "(\(color)) == 'rgb(4, 5, 6) two' ? 'restyled' : ''", in: webView) == "restyled")
+    }
+
+    /// With remote content off the rule list keeps the user's stylesheet off the web like the document:
+    /// a picture it names is not fetched. On, it is.
+    @Test func customStylesheetLoadsFromTheWebOnlyWhenAllowed() async throws {
+        let listener = try LoopbackListener()
+        await listener.start()
+        defer { listener.stop() }
+        let css = "body { background-image: url('http://127.0.0.1:\(listener.port)/paper.png'); }"
+        let (offline, blocking) = preview()
+        blocking.show(body: "<p id=\"p\">offline</p>", title: "t", theme: .macOS, baseURL: nil, remoteContent: false, customCSS: css)
+        #expect(try await answer(of: paragraph, in: offline) == "offline")
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(listener.connections == 0)
+        let (online, loading) = preview()
+        loading.show(body: "<p id=\"p\">online</p>", title: "t", theme: .macOS, baseURL: nil, remoteContent: true, customCSS: css)
+        #expect(try await answer(of: paragraph, in: online) == "online")
+        for _ in 0..<40 where listener.connections == 0 {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(listener.connections > 0)
+    }
+
     @Test func blockerCompilesOnce() async {
         let first = await RemoteContentBlocker.shared.ruleList()
         let second = await RemoteContentBlocker.shared.ruleList()
@@ -63,7 +95,10 @@ import WebKit
         let (webView, coordinator) = preview()
         coordinator.show(body: "<meta http-equiv=\"refresh\" content=\"0;url=https://example.com/\"><p id=\"p\">stay</p>",
                          title: "t", theme: .macOS, baseURL: nil, remoteContent: true)
-        try await Task.sleep(for: .seconds(2))
+        // The page is there (its process may take seconds to start when every suite runs), and a
+        // second later, long after the refresh it asks for at once, it still is.
+        #expect(try await answer(of: paragraph, in: webView, within: 15) == "stay")
+        try await Task.sleep(for: .seconds(1))
         #expect(webView.url?.absoluteString == "about:blank")
         #expect((try? await webView.evaluateJavaScript(paragraph) as? String) == "stay")
     }

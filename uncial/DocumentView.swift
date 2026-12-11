@@ -9,6 +9,10 @@ struct DocumentView: View {
     @State private var windowHandle = DocumentWindowHandle()
     @State private var previewFind = PreviewFindController()
     @State private var exporter = DocumentExporter()
+    /// The token of the last `uncial` request applied (`DocumentViewModel.presentation`), and the line
+    /// it asks for until the panes of its mode are there.
+    @State private var appliedPresentation = 0
+    @State private var lineToReveal: Int?
     private let settings: AppSettings
     /// Where the document is now: SwiftUI builds the view again with the new URL when the file is
     /// renamed or moved while open, and the model (kept by `@State`) follows.
@@ -35,10 +39,17 @@ struct DocumentView: View {
         VStack(spacing: 0) {
             // A closed window's panes go, and with them the web view's WebContent process (STAB-5).
             if model.isOpen {
-                SplitPanes(showsLeading: mode.showsEditor, showsTrailing: mode.showsPreview, ratio: settings.splitRatio) {
-                    editor
-                } trailing: {
-                    preview
+                HStack(spacing: 0) {
+                    // The outline, beside the panes in every mode (View ▸ Show Outline).
+                    if settings.showOutline {
+                        OutlineView(headings: model.headings, sync: sync) { reveal($0) }
+                        Divider()
+                    }
+                    SplitPanes(showsLeading: mode.showsEditor, showsTrailing: mode.showsPreview, ratio: settings.splitRatio) {
+                        editor
+                    } trailing: {
+                        preview
+                    }
                 }
             }
             // A failed save or reload, whatever panes are showing (Read Only has no editor to show it under).
@@ -55,9 +66,17 @@ struct DocumentView: View {
                 StatusBarView(mode: mode, statistics: model.statistics)
             }
         }
-        .frame(minWidth: mode == .split ? 600 : 480, minHeight: 320)
+        .frame(minWidth: (mode == .split ? 600 : 480) + (settings.showOutline ? OutlineView.width + 1 : 0), minHeight: 320)
         .background(DocumentWindowBridge(model: model, isEdited: model.needsSavePrompt, handle: windowHandle).frame(width: 0, height: 0))
         .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    settings.showOutline.toggle()
+                } label: {
+                    Label("Outline", systemImage: "sidebar.left")
+                }
+                .help("\(settings.showOutline ? "Hide" : "Show") Outline \(AppShortcut.outline.display)")
+            }
             ToolbarItem(placement: .primaryAction) {
                 Picker("Editor Mode", selection: $mode) {
                     ForEach(EditorMode.allCases) { mode in
@@ -73,9 +92,12 @@ struct DocumentView: View {
         // the dot in the close button that `DocumentWindowGuard` sets.
         .navigationSubtitle(model.needsSavePrompt ? "Edited" : "")
         .focusedSceneValue(\.reloadDocument, ReloadAction { reload() })
-        .focusedSceneValue(\.saveDocument, SaveAction { model.saveNow() })
+        .focusedSceneValue(\.saveDocument, SaveAction { save() })
         .focusedSceneValue(\.exportDocument, ExportAction(isRunning: exporter.isRunning) {
-            exporter.run(ExportSnapshot(model: model), settings: settings, window: windowHandle.guardian?.window)
+            exporter.run(ExportSnapshot(model: model, customCSS: settings.customCSS), settings: settings, window: windowHandle.guardian?.window)
+        })
+        .focusedSceneValue(\.printDocument, PrintAction(isRunning: exporter.isRunning) {
+            exporter.print(ExportSnapshot(model: model, customCSS: settings.customCSS), window: windowHandle.guardian?.window)
         })
         .focusedSceneValue(\.editorMode, $mode)
         .focusedSceneValue(\.findInDocument, FindAction(supportsReplace: mode.showsEditor) { action in
@@ -85,13 +107,17 @@ struct DocumentView: View {
                 previewFind.perform(action)
             }
         })
+        .focusedSceneValue(\.formatDocument, formatAction)
         .onChange(of: mode) { old, new in
             if old.showsEditor, !new.showsEditor {
                 model.saveIfAutomatic()
             }
             previewFind.hide()
+            sync.panesDidChange(editor: (old.showsEditor, new.showsEditor), preview: (old.showsPreview, new.showsPreview))
             updateSync()
+            revealRequestedLine()
         }
+        .onChange(of: model.presentation, initial: true) { _, request in present(request) }
         .onChange(of: settings.syncScrolling) { updateSync() }
         .onChange(of: settings.theme) { model.theme = settings.theme }
         .onChange(of: settings.autosave) { model.autosaves = settings.autosave }
@@ -106,6 +132,15 @@ struct DocumentView: View {
         .onDisappear { model.saveIfAutomatic() }
     }
 
+    /// File ▸ Save, through the window's guard: an untitled document's first save asks where, on a sheet.
+    private func save() {
+        if let guardian = windowHandle.guardian {
+            guardian.save()
+        } else {
+            model.saveNow()
+        }
+    }
+
     /// View ▸ Reload, through the window's guard so unsaved edits get a confirmation sheet.
     private func reload() {
         if let guardian = windowHandle.guardian {
@@ -117,6 +152,46 @@ struct DocumentView: View {
 
     private func updateSync() {
         sync.isEnabled = mode == .split && settings.syncScrolling
+    }
+
+    /// An outline click: the panes go to the heading, and the caret stays where it is. A pane that is
+    /// not showing keeps no target: it would find it when a mode brings it back, long after.
+    private func reveal(_ heading: MarkdownOutline.Heading) {
+        sync.reveal(line: Double(heading.line))
+        sync.keepTargets(editor: mode.showsEditor, preview: mode.showsPreview)
+    }
+
+    /// Format ▸ … needs an editor: without one (Read Only) there is no action and the menu's items are
+    /// disabled. A property of its own: one more expression in `body`'s chain of modifiers and the
+    /// compiler gives up type-checking it.
+    private var formatAction: FormatAction? {
+        mode.showsEditor ? FormatAction { editorHandle.perform($0) } : nil
+    }
+
+    /// What the `uncial` command asked of this window, once per request: `--mode`, or for `--wait` a
+    /// mode to edit in when the window's has no editor, then `--line`. A change of mode comes first:
+    /// leaving Split View forgets the preview's target, so the line is shown after the mode has changed.
+    private func present(_ request: DocumentViewModel.Presentation?) {
+        guard let request, request.token != appliedPresentation else { return }
+        appliedPresentation = request.token
+        lineToReveal = request.line
+        let wanted = request.mode ?? (request.isEditing && !mode.showsEditor ? .rawEditor : mode)
+        if wanted != mode {
+            mode = wanted
+        } else {
+            revealRequestedLine()
+        }
+    }
+
+    /// Both panes go to the requested line, and the caret to its start when an editor shows.
+    private func revealRequestedLine() {
+        guard let line = lineToReveal else { return }
+        lineToReveal = nil
+        sync.reveal(line: Double(line))
+        sync.keepTargets(editor: mode.showsEditor, preview: mode.showsPreview)
+        if mode.showsEditor {
+            editorHandle.placeCaret(atLine: line)
+        }
     }
 
     private var editor: some View {
@@ -162,10 +237,11 @@ struct DocumentView: View {
                 lineNumbers: settings.showLineNumbers,
                 baseURL: model.fileURL?.deletingLastPathComponent(),
                 remoteContent: settings.loadRemoteContent,
+                customCSS: settings.customCSS,
                 attachments: settings.attachmentSearch,
                 handle: previewFind.handle,
                 scrollTarget: sync.previewTarget,
-                onScroll: { sync.previewDidScroll(toLine: $0) }
+                onScroll: { sync.previewDidReport(line: $0) }
             )
         }
     }

@@ -66,7 +66,7 @@ import Testing
 
     @Test func rendersFrontMatterAsBlock() {
         let html = renderer.renderBody("---\ntitle: Hi\n---\n# Body")
-        #expect(html.hasPrefix("<pre class=\"front-matter\">title: Hi</pre>"))
+        #expect(html.hasPrefix("<details class=\"front-matter\"><summary>Front Matter</summary><table><tbody>\n<tr><th scope=\"row\">title</th><td>Hi</td></tr>\n</tbody></table></details>\n"))
         #expect(html.contains("<h1 id=\"body\">Body</h1>"))
     }
 
@@ -151,7 +151,7 @@ import Testing
         let html = renderer.renderBody("---\na: 1\n---\n# T\n\npara", sourcePositions: true)
         #expect(html.contains("data-sourcepos=\"4:1-4:3\""))
         #expect(html.contains("<p data-line=\"6\" data-sourcepos=\"6:1-6:4\">para</p>"))
-        #expect(html.hasPrefix("<pre class=\"front-matter\">"))
+        #expect(html.hasPrefix("<details class=\"front-matter\">"))
     }
 
     /// Math is taken from the source before cmark reads it: backslash escapes, `*` and `_` inside
@@ -186,6 +186,49 @@ import Testing
         let html = renderer.renderBody("# The $x$ value\n\n$$\na \\\\\nb\n$$\n\nafter", sourcePositions: true)
         #expect(html.contains("id=\"the-x-value\""))
         #expect(html.contains("<p data-line=\"8\" data-sourcepos=\"8:1-8:5\">after</p>"))
+    }
+
+    /// GitHub's shortcodes become emoji in the text of the page, front matter aside; code keeps them as
+    /// written, a formula its TeX (`:x:` is a shortcode, and a ratio), a heading its GitHub anchor.
+    @Test func emojiShortcodesBecomeEmojiInText() {
+        let html = renderer.renderBody("""
+        ---
+        mood: ":tada:"
+        ---
+        # Shipped :rocket:
+
+        Done :tada: and `:tada:`, $a:x:b$, [:link:](https://example.com/:x:)
+
+        ```
+        :tada:
+        ```
+
+        | a :+1: |
+        |---|
+        | :-1: |
+        """, sourcePositions: true)
+        #expect(html.contains("<td>:tada:</td>"))
+        #expect(html.contains("<h1 id=\"shipped-rocket\" data-line=\"4\" data-sourcepos=\"4:1-4:18\">Shipped 🚀</h1>"))
+        #expect(html.contains("Done 🎉 and <code>:tada:</code>"))
+        #expect(html.contains("<annotation encoding=\"application/x-tex\">a:x:b</annotation>") && !html.contains("a❌b"))
+        #expect(html.contains("<a href=\"https://example.com/:x:\">🔗</a>"))
+        let fence = html.range(of: "<pre").flatMap { start in html.range(of: "</pre>", range: start.upperBound..<html.endIndex).map { html[start.lowerBound..<$0.upperBound] } }
+        #expect(fence?.contains(":tada:") == true && fence?.contains("🎉") == false)
+        #expect(html.contains("a 👍</th>") && html.contains("👎</td>"))
+    }
+
+    /// The user's stylesheet goes into every page that is shown or leaves the app, after the theme's
+    /// rules in the same `<style>`: Quick Look's page and the exported one.
+    @Test func pagesCarryTheCustomStylesheet() throws {
+        let custom = "h1 { color: rebeccapurple; }"
+        for page in [renderer.renderDocument("# T", title: "t", customCSS: custom),
+                     renderer.renderExport("# T", title: "t", customCSS: custom),
+                     HTMLDocument.wrap(body: "", title: "t", customCSS: custom)] {
+            let rule = try #require(page.range(of: custom))
+            #expect(try #require(page.range(of: ".markdown-body {")).lowerBound < rule.lowerBound)
+            #expect(rule.upperBound < (try #require(page.range(of: "</style>"))).lowerBound)
+        }
+        #expect(!renderer.renderDocument("# T", title: "t").contains("rebeccapurple"))
     }
 
     /// A page that leaves the app is opened by browsers, which run what the app never does: the policy

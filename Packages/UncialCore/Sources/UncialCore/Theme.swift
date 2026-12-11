@@ -41,11 +41,39 @@ extension Theme {
     public var typography: PageTypography {
         switch self {
         case .macOS:
-            PageTypography(bodySize: 15, lineHeight: 1.5, headingSizes: [26, 22, 17, 15, 13, 13], boldTopHeadings: true)
+            PageTypography(bodySize: 15, lineHeight: 1.5, headingSizes: [26, 22, 17, 15, 13, 13], boldTopHeadings: true,
+                           contentWidth: 760, radius: 6, headingTracking: [-0.02, -0.015, -0.01, 0, 0, 0], secondHeadingMarginTop: 32,
+                           ruleHeight: 1, quoteBorderWidth: 3, bordersCodeBlocks: true, headerRowBorderWidth: 2, isAntialiased: true)
         case .github:
-            PageTypography(bodySize: 16, lineHeight: 1.5, headingSizes: [32, 24, 20, 16, 14, 13.6], boldTopHeadings: false)
+            PageTypography(bodySize: 16, lineHeight: 1.5, headingSizes: [32, 24, 20, 16, 14, 13.6], boldTopHeadings: false,
+                           contentWidth: 860, radius: 6)
         case .solarized:
-            PageTypography(bodySize: 16, lineHeight: 1.6, headingSizes: [32, 24, 20, 16, 14, 13.6], boldTopHeadings: false)
+            PageTypography(bodySize: 16, lineHeight: 1.6, headingSizes: [32, 24, 20, 16, 14, 13.6], boldTopHeadings: false,
+                           contentWidth: 820, radius: 4, strongTakesHeadingColor: true)
+        }
+    }
+
+    /// The page's colors the editor palette does not carry, for an editor that draws the page's look
+    /// itself: the values the theme's stylesheet sets. nil for the macOS theme, whose page uses the
+    /// system's colors.
+    public var pagePalette: PagePalette? {
+        switch self {
+        case .macOS:
+            nil
+        case .github:
+            PagePalette(
+                light: .init(heading: 0x1F2328, border: 0xD1D9E0, borderMuted: 0xD8DEE4, codeBackground: 0xF6F8FA, codeForeground: nil,
+                             rowAlt: 0xF6F8FA, quoteBorder: 0xD1D9E0, mark: 0xFFF8C5, markAlpha: 1),
+                dark: .init(heading: 0xF0F6FC, border: 0x3D444D, borderMuted: 0x30363D, codeBackground: 0x151B23, codeForeground: nil,
+                            rowAlt: 0x151B23, quoteBorder: 0x3D444D, mark: 0x3A2D00, markAlpha: 1)
+            )
+        case .solarized:
+            PagePalette(
+                light: .init(heading: 0x586E75, border: 0xEEE8D5, borderMuted: 0xEEE8D5, codeBackground: 0xEEE8D5, codeForeground: 0x586E75,
+                             rowAlt: 0xF6EFDC, quoteBorder: 0x93A1A1, mark: 0xB58900, markAlpha: 0.25),
+                dark: .init(heading: 0x93A1A1, border: 0x073642, borderMuted: 0x073642, codeBackground: 0x073642, codeForeground: 0x93A1A1,
+                            rowAlt: 0x03303C, quoteBorder: 0x586E75, mark: 0xB58900, markAlpha: 0.35)
+            )
         }
     }
 
@@ -151,16 +179,125 @@ public struct PageTypography: Equatable, Sendable {
     public let headingSizes: [Double]
     /// Whether h1 and h2 are bold (700) rather than semibold (600).
     public let boldTopHeadings: Bool
+    /// `--content-width`: the widest the article gets, its padding included.
+    public let contentWidth: Double
+    /// `--radius`: the corners of code, code blocks and callouts.
+    public let radius: Double
+    /// `letter-spacing` of h1 … h6, in em of the heading's size.
+    public let headingTracking: [Double]
+    /// `margin-top` of an h2 (the base sheet's is `headingMarginTop`, for every level).
+    public let secondHeadingMarginTop: Double
+    /// The height of an `hr`.
+    public let ruleHeight: Double
+    /// `border-left-width` of a blockquote.
+    public let quoteBorderWidth: Double
+    /// Whether a code block has a 1 px border in `--border-muted`.
+    public let bordersCodeBlocks: Bool
+    /// `border-bottom-width` of a table's header cells.
+    public let headerRowBorderWidth: Double
+    /// Whether `strong` text takes `--heading`'s color.
+    public let strongTakesHeadingColor: Bool
+    /// Whether the body has `-webkit-font-smoothing: antialiased`.
+    public let isAntialiased: Bool
     /// The base sheet's line height for headings and for code blocks, and code's size relative to its text.
     public static let headingLineHeight = 1.25
     public static let codeLineHeight = 1.45
     public static let codeScale = 0.85
+    /// The base sheet's measures in CSS pixels: the article's padding (and what it is in a view at most
+    /// `narrowWidth` wide), the margin under a block and above a heading or around a rule, a list's and
+    /// a quote's indentation in em, the room between list items in em, the padding of a code block, of
+    /// inline code in em, of a table cell and of a callout, the room above a callout's content, the
+    /// padding above an h1's or h2's divider in em, the left padding that holds the line numbers in em.
+    public static let pagePadding = 40.0
+    public static let pagePaddingTop = 32.0
+    public static let pagePaddingBottom = 64.0
+    public static let narrowWidth = 640.0
+    public static let narrowPadding = 16.0
+    public static let blockMargin = 16.0
+    public static let headingMarginTop = 24.0
+    public static let ruleMargin = 24.0
+    public static let listIndent = 2.0
+    public static let listItemGap = 0.25
+    public static let quotePadding = 1.0
+    public static let codeBlockPadding = 16.0
+    public static let codePaddingHorizontal = 0.4
+    public static let codePaddingVertical = 0.2
+    public static let cellPaddingHorizontal = 13.0
+    public static let cellPaddingVertical = 6.0
+    public static let calloutPaddingHorizontal = 16.0
+    public static let calloutPaddingVertical = 12.0
+    public static let calloutContentMargin = 8.0
+    public static let calloutTitleGap = 8.0
+    public static let headingDividerPadding = 0.3
+    public static let lineNumberGutter = 4.5
+    public static let lineNumberWidth = 3.5
+    /// The footnotes at the page's end: the room above them, the room between their rule and the
+    /// first one (the section's padding and the 16 px above a list item's paragraph), their size
+    /// against the body's, and a reference's against the text it stands in.
+    /// The folded front matter's size against the body's.
+    public static let frontMatterScale = 0.85
+    public static let footnotesMarginTop = 32.0
+    public static let footnotesPaddingTop = 8.0
+    public static let footnoteScale = 0.85
+    public static let footnoteReferenceScale = 0.75
 
-    public init(bodySize: Double, lineHeight: Double, headingSizes: [Double], boldTopHeadings: Bool) {
+    public init(bodySize: Double, lineHeight: Double, headingSizes: [Double], boldTopHeadings: Bool, contentWidth: Double, radius: Double,
+                headingTracking: [Double] = [0, 0, 0, 0, 0, 0], secondHeadingMarginTop: Double = PageTypography.headingMarginTop,
+                ruleHeight: Double? = nil, quoteBorderWidth: Double? = nil, bordersCodeBlocks: Bool = false, headerRowBorderWidth: Double = 1,
+                strongTakesHeadingColor: Bool = false, isAntialiased: Bool = false) {
         self.bodySize = bodySize
         self.lineHeight = lineHeight
         self.headingSizes = headingSizes
         self.boldTopHeadings = boldTopHeadings
+        self.contentWidth = contentWidth
+        self.radius = radius
+        self.headingTracking = headingTracking
+        self.secondHeadingMarginTop = secondHeadingMarginTop
+        // The base sheet gives both in em of the body: `hr { height: .25em }`, `border-left: .25em solid`.
+        self.ruleHeight = ruleHeight ?? bodySize * 0.25
+        self.quoteBorderWidth = quoteBorderWidth ?? bodySize * 0.25
+        self.bordersCodeBlocks = bordersCodeBlocks
+        self.headerRowBorderWidth = headerRowBorderWidth
+        self.strongTakesHeadingColor = strongTakesHeadingColor
+        self.isAntialiased = isAntialiased
+    }
+}
+
+/// The page's colors beyond `EditorPalette`'s as 0xRRGGBB, one set per appearance: `--heading`,
+/// `--border`, `--border-muted`, `--code-bg`, `--code-fg` (nil for `currentColor`), `--row-alt`,
+/// `--quote-border` and `--mark` with its alpha.
+public struct PagePalette: Equatable, Sendable {
+    public struct Colors: Equatable, Sendable {
+        public let heading: UInt32
+        public let border: UInt32
+        public let borderMuted: UInt32
+        public let codeBackground: UInt32
+        public let codeForeground: UInt32?
+        public let rowAlt: UInt32
+        public let quoteBorder: UInt32
+        public let mark: UInt32
+        public let markAlpha: Double
+
+        public init(heading: UInt32, border: UInt32, borderMuted: UInt32, codeBackground: UInt32, codeForeground: UInt32?, rowAlt: UInt32,
+                    quoteBorder: UInt32, mark: UInt32, markAlpha: Double) {
+            self.heading = heading
+            self.border = border
+            self.borderMuted = borderMuted
+            self.codeBackground = codeBackground
+            self.codeForeground = codeForeground
+            self.rowAlt = rowAlt
+            self.quoteBorder = quoteBorder
+            self.mark = mark
+            self.markAlpha = markAlpha
+        }
+    }
+
+    public let light: Colors
+    public let dark: Colors
+
+    public init(light: Colors, dark: Colors) {
+        self.light = light
+        self.dark = dark
     }
 }
 

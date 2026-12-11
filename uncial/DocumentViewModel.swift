@@ -11,22 +11,30 @@ import UncialCore
 /// edits pending, `externalChangePolicy` decides (ask on a sheet, keep the edits, reload).
 @Observable
 final class DocumentViewModel {
-    private(set) var fileURL: URL?
+    private(set) var fileURL: URL? {
+        didSet { isUntitled = untitled.holds(fileURL) }
+    }
     private(set) var text: String
     private(set) var body = ""
     private(set) var statistics: DocumentStatistics
+    /// The document's headings, for the outline: read when the model starts, so they are there with the
+    /// window, then with every render, like the statistics.
+    private(set) var headings: [MarkdownOutline.Heading] = []
     private(set) var loadError: String?
     private(set) var saveError: String?
 
     /// What the window reports under its panes, in every mode: a failed save, or a failed reload while
     /// the page still shows the text read before (with nothing to show, the page itself says it).
     var problem: String? {
-        if let saveError { return "Couldn't save: \(saveError)" }
-        if let loadError, !body.isEmpty { return "Couldn't reload: \(loadError)" }
+        if let saveError { return String(localized: "Couldn't save: \(saveError)") }
+        if let loadError, !body.isEmpty { return String(localized: "Couldn't reload: \(loadError)") }
         return nil
     }
 
-    var title: String { fileURL?.lastPathComponent ?? "Markdown" }
+    var title: String { isUntitled ? UntitledDocuments.title : fileURL?.lastPathComponent ?? "Markdown" }
+    /// Whether the document has no place of its own yet (File ▸ New): its file is a scratch file in
+    /// the untitled folder, nothing writes it on its own, and its first save asks where (`save(to:)`).
+    private(set) var isUntitled: Bool
     /// The document theme: mermaid.js bakes its colors into the diagrams it draws, so a change re-renders.
     var theme: Theme {
         didSet { if theme != oldValue { render() } }
@@ -35,7 +43,11 @@ final class DocumentViewModel {
     /// Unsaved edits that nothing will write on its own (a manually saved document, an external
     /// change awaiting its answer, or an automatic save that failed): closing, quitting and
     /// reverting ask first.
-    var needsSavePrompt: Bool { hasUnsavedChanges && (!autosaves || pendingExternalChange != nil || saveError != nil) }
+    var needsSavePrompt: Bool {
+        // An untitled document's text is in its window only, whatever the save policy.
+        if isUntitled { return !text.isEmpty }
+        return hasUnsavedChanges && (!autosaves || pendingExternalChange != nil || saveError != nil)
+    }
 
     /// Whether edits are written shortly after typing pauses (`AppSettings.autosave`). Changing the
     /// policy settles the file: what was typed under either promise is written right away.
@@ -70,6 +82,7 @@ final class DocumentViewModel {
     private(set) var encoding: String.Encoding
     /// The text was read with replacement characters (`MarkdownText.Decoded.isLossy`), so it is not written back.
     private var isLossy: Bool
+    private let untitled: UntitledDocuments
     private let renderer = MarkdownRenderer()
     private let renderDelay: Duration
     private let saveDelay: Duration
@@ -89,9 +102,12 @@ final class DocumentViewModel {
         theme: Theme = .default,
         renderDelay: Duration = .milliseconds(150),
         saveDelay: Duration = .milliseconds(500),
-        starts: Bool = true
+        starts: Bool = true,
+        untitled: UntitledDocuments = .shared
     ) {
         self.fileURL = fileURL
+        self.untitled = untitled
+        isUntitled = untitled.holds(fileURL)
         self.theme = theme
         self.renderDelay = renderDelay
         self.saveDelay = saveDelay
@@ -101,6 +117,22 @@ final class DocumentViewModel {
         diskText = initialText
         statistics = DocumentStatistics(text: initialText)
         if starts { start() }
+    }
+
+    /// What the `uncial` command asked of the document's window: a mode (`--mode`), a line to show
+    /// (`--line`, 1-based) and, when the command waits for the window to close (`--wait`), a mode with
+    /// an editor. Every request has a new `token`; `DocumentView` applies each once.
+    struct Presentation: Equatable {
+        var mode: EditorMode?
+        var line: Int?
+        var isEditing = false
+        var token = 0
+    }
+
+    private(set) var presentation: Presentation?
+
+    func present(mode: EditorMode?, line: Int?, isEditing: Bool) {
+        presentation = Presentation(mode: mode, line: line, isEditing: isEditing, token: (presentation?.token ?? 0) + 1)
     }
 
     /// Whether the document's window is open; `close()` ends it.
@@ -113,13 +145,21 @@ final class DocumentViewModel {
     func start() {
         guard isOpen, !hasStarted else { return }
         hasStarted = true
+        headings = MarkdownOutline.headings(in: text)
         render()
         watch()
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.saveIfAutomatic() }
+            MainActor.assumeIsolated { self?.prepareForTermination() }
         }
+    }
+
+    /// The app quits, its windows reviewed: what saves on its own is written, and an untitled document
+    /// still open was given up, so its scratch folder goes.
+    func prepareForTermination() {
+        saveIfAutomatic()
+        discardScratch()
     }
 
     /// The window closed (after its last automatic save): the watcher stops, renders and a pending save
@@ -141,6 +181,12 @@ final class DocumentViewModel {
             NotificationCenter.default.removeObserver(terminationObserver)
             self.terminationObserver = nil
         }
+        discardScratch()
+    }
+
+    /// An untitled document that goes unsaved takes its scratch folder with it.
+    private func discardScratch() {
+        if isUntitled, let fileURL { untitled.discard(fileURL) }
     }
 
     deinit {
@@ -155,7 +201,7 @@ final class DocumentViewModel {
         guard newText != text else { return }
         text = newText
         scheduleRender()
-        if autosaves {
+        if autosaves, !isUntitled {
             scheduleSave()
         }
     }
@@ -164,7 +210,7 @@ final class DocumentViewModel {
     /// a manually saved document keeps them for File ▸ Save, and nothing is written while the Ask
     /// question is open.
     func saveIfAutomatic() {
-        if autosaves, pendingExternalChange == nil {
+        if autosaves, !isUntitled, pendingExternalChange == nil {
             saveNow()
         }
     }
@@ -181,6 +227,8 @@ final class DocumentViewModel {
         case adopted
         /// The write failed; `saveError` says why.
         case failed
+        /// The document is untitled: nothing was written, the window asks where and calls `save(to:)`.
+        case needsLocation
     }
 
     /// Writes the editor text now when it differs from the file. A change another program made
@@ -201,9 +249,10 @@ final class DocumentViewModel {
     private func save(asking: Bool) -> SaveOutcome {
         saveTask?.cancel()
         saveTask = nil
+        guard !isUntitled else { return .needsLocation }
         guard let fileURL, hasUnsavedChanges else { return .unchanged }
         guard !isLossy else {
-            saveError = "“\(title)” is in a text encoding Uncial could not read without loss; saving would replace the characters it could not read."
+            saveError = String(localized: "“\(title)” is in a text encoding Uncial could not read without loss; saving would replace the characters it could not read.")
             return .failed
         }
         if pendingDisk != nil {
@@ -233,6 +282,56 @@ final class DocumentViewModel {
             saveError = error.localizedDescription
             return .failed
         }
+    }
+
+    /// An untitled document's first save, to the place the user chose (over a file there, which the save
+    /// panel asked about): the text is written, what was pasted or dropped into the document moves next
+    /// to it (a link to a file that had to take another name follows it), the scratch folder goes, and
+    /// the document is that file from now on. A failed write changes nothing.
+    @discardableResult
+    func save(to url: URL) -> SaveOutcome {
+        guard isUntitled, let scratch = fileURL else { return saveNow() }
+        saveTask?.cancel()
+        saveTask = nil
+        guard !untitled.holds(url) else {
+            saveError = String(localized: "“\(url.lastPathComponent)” would be in the folder for untitled documents, which is removed with them. Choose another folder.")
+            return .failed
+        }
+        let scratchFolder = scratch.deletingLastPathComponent()
+        let directory = url.deletingLastPathComponent()
+        // Links to files elsewhere are written from the document's new place.
+        let placed = UntitledDocuments.rebasingLinks(in: text, from: scratchFolder, to: directory)
+        do {
+            try Self.write(Data(placed.utf8), to: url)
+        } catch {
+            saveError = error.localizedDescription
+            return .failed
+        }
+        saveError = nil
+        if placed != text { text = placed }
+        do {
+            let renamed = try UntitledDocuments.moveCompanions(from: scratchFolder, to: directory)
+            var moved = text
+            for (old, new) in renamed {
+                moved = moved.replacingOccurrences(of: "](\(old))", with: "](\(new))")
+            }
+            if moved != text {
+                text = moved
+                try Self.write(Data(moved.utf8), to: url)
+            }
+            untitled.discard(scratch)
+        } catch {
+            // The text is in its file; the scratch folder stays, with what could not be moved.
+            saveError = String(localized: "the files pasted into the document could not all be moved next to “\(url.lastPathComponent)”: \(error.localizedDescription)")
+        }
+        diskText = text
+        encoding = .utf8
+        watcher?.stop()
+        watcher = nil
+        fileURL = url
+        if hasStarted, isOpen { watch() }
+        render()
+        return .written
     }
 
     /// The document was renamed or moved while open (Finder, `mv`, a sync client): saving,
@@ -437,10 +536,12 @@ final class DocumentViewModel {
             }
             let body = renderer.renderBody(text, baseURL: baseURL, sourcePositions: true, diagrams: diagrams, remoteContent: remoteContent, attachments: attachments)
             let statistics = DocumentStatistics(text: text)
+            let headings = MarkdownOutline.headings(in: text)
             await MainActor.run { [weak self] in
                 guard let self, self.generation == generation else { return }
                 self.body = body
                 self.statistics = statistics
+                self.headings = headings
             }
         }
     }

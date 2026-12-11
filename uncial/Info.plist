@@ -41,6 +41,9 @@
 					<string>mdwn</string>
 					<string>mdtxt</string>
 					<string>mdtext</string>
+					<string>mdx</string>
+					<string>qmd</string>
+					<string>rmd</string>
 				</array>
 			</dict>
 		</dict>

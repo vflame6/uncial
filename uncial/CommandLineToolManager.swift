@@ -134,7 +134,7 @@ final class CommandLineToolManager {
             } else {
                 try await self.runAsAdministrator(
                     "/bin/mkdir -p \(Self.shellQuoted(Self.installFolder)) && /bin/ln -sfh \(Self.shellQuoted(script)) \(Self.shellQuoted(link))",
-                    "Uncial wants to install the uncial command in \(Self.installFolder)."
+                    String(localized: "Uncial wants to install the uncial command in \(Self.installFolder).")
                 )
             }
         }
@@ -151,7 +151,7 @@ final class CommandLineToolManager {
             } else {
                 try await self.runAsAdministrator(
                     "/bin/test -L \(Self.shellQuoted(link)) && /bin/rm \(Self.shellQuoted(link))",
-                    "Uncial wants to remove the uncial command from \(folder)."
+                    String(localized: "Uncial wants to remove the uncial command from \(folder).")
                 )
             }
         }

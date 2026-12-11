@@ -50,7 +50,7 @@ import UncialCore
         #expect(color(storage, 9) == style.color(for: .keyword))
         #expect(color(storage, 13) == style.foreground)
         #expect(color(storage, 19) == style.color(for: .comment))
-        #expect(storage.attribute(.blockDecoration, at: 9, effectiveRange: nil) as? String == "code")
+        #expect((storage.attribute(.blockDecoration, at: 9, effectiveRange: nil) as? BlockDecoration)?.box == .code(x: 0, right: 0))
         #expect(color(storage, 0) == style.muted)
     }
 

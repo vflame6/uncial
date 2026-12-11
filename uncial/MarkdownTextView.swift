@@ -90,7 +90,7 @@ struct MarkdownTextView: NSViewRepresentable {
         textView.theme = theme
         textView.string = text
         textView.fontSize = fontSize
-        scrollView.rulersVisible = showsLineNumbers
+        textView.showsLineNumbers = showsLineNumbers
         context.coordinator.textView = textView
         context.coordinator.observeScrolling(of: scrollView)
         handle.textView = textView
@@ -105,9 +105,7 @@ struct MarkdownTextView: NSViewRepresentable {
         context.coordinator.onChange = onChange
         context.coordinator.onScroll = onScroll
         textView.fontSize = fontSize
-        if scrollView.rulersVisible != showsLineNumbers {
-            scrollView.rulersVisible = showsLineNumbers
-        }
+        textView.showsLineNumbers = showsLineNumbers
         textView.autoPairingEnabled = autoPairing
         textView.continuesLists = continueLists
         textView.baseURL = baseURL
@@ -180,8 +178,9 @@ final class ThemedTextView: NSTextView {
         let layoutManager = InlineLayoutManager()
         layoutManager.allowsNonContiguousLayout = true
         storage.addLayoutManager(layoutManager)
-        let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        let container = PageTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
         container.widthTracksTextView = true
+        container.lineFragmentPadding = InlineStyle.lineFragmentPadding
         layoutManager.addTextContainer(container)
         let textView = ThemedTextView(frame: .zero, textContainer: container)
         layoutManager.delegate = textView
@@ -197,6 +196,29 @@ final class ThemedTextView: NSTextView {
     /// Body size in points; 13 is the system size.
     var fontSize: CGFloat = 13 {
         didSet { if fontSize != oldValue { applyStyle() } }
+    }
+
+    /// Line numbers (Show Line Numbers). The source look has them in the scroll view's ruler, a gutter
+    /// of its own. Live Preview has them where the page has them: in the text's own left margin, drawn
+    /// by `InlineLayoutManager` for the blocks the page numbers, and the ruler goes.
+    var showsLineNumbers = false {
+        didSet {
+            guard showsLineNumbers != oldValue else { return }
+            updateLineNumberRuler()
+            updateInsets()
+            if presentation == .inline { rehighlight() }
+        }
+    }
+
+    private func updateLineNumberRuler() {
+        guard let scrollView = enclosingScrollView else { return }
+        let visible = showsLineNumbers && presentation != .inline
+        if scrollView.rulersVisible != visible { scrollView.rulersVisible = visible }
+    }
+
+    /// The inline presentation's styling for the current look.
+    private var inlineStyle: InlineStyle {
+        InlineStyle(style: style, numbersLines: showsLineNumbers)
     }
 
     /// Set while `scroll(toLine:)` moves the view so the bounds change is not reported as user scrolling.
@@ -227,17 +249,15 @@ final class ThemedTextView: NSTextView {
         backgroundColor = style.background
         insertionPointColor = style.foreground
         enclosingScrollView?.backgroundColor = style.background
-        linkTextAttributes = [.foregroundColor: style.accent, .cursor: NSCursor.iBeam]
+        // A rendered link is followed by a click, as on the page (the caret's line shows no links).
+        linkTextAttributes = [.foregroundColor: style.page.accent, .cursor: NSCursor.pointingHand]
+        updateInsets()
         if let layoutManager = layoutManager as? InlineLayoutManager {
-            layoutManager.codeBackground = InlineStyle(style: style).codeBackground
-            layoutManager.revealBackground = InlineStyle(style: style).revealBackground
+            layoutManager.smoothsFonts = !(presentation == .inline && style.typography.isAntialiased)
+            layoutManager.style = style
+            layoutManager.revealBackground = inlineStyle.revealBackground
             layoutManager.revealPadding = InlineStyle.revealPadding * style.scale
-            layoutManager.lineColor = style.muted
-            layoutManager.accent = style.accent
-            layoutManager.separatorColor = style.muted.withAlphaComponent(0.35)
             layoutManager.calloutColors = Dictionary(uniqueKeysWithValues: Callouts.Role.allCases.map { ($0, style.calloutColor(for: $0)) })
-            layoutManager.calloutTitleFont = style.calloutTitleFont
-            layoutManager.calloutIconSize = InlineStyle.calloutIconSize * style.scale
         }
         rehighlight()
     }
@@ -291,13 +311,14 @@ final class ThemedTextView: NSTextView {
             case .inline:
                 // A diagram or formula the caret is in stays source, so the reveal is settled first, from the new tokens.
                 reveal = reading.blocks.revealedRange(for: selectedRange(), in: reading.text)
-                found = InlineStyle(style: style).apply(reading.tokens, to: target, images: { self.image(for: $0) },
+                found = inlineStyle.apply(reading.tokens, facts: reading.facts, to: target, images: { self.image(for: $0) },
                                                         loadedImages: { self.loadedImage(for: $0) }, diagrams: { self.image(forDiagram: $0) },
+                                                        tables: { self.image(forTable: $0, width: $1) },
                                                         math: { self.picture(forMath: $0, display: $1) }, revealed: reveal, textWidth: textWidth)
                 foundMarkers = MarkerIndex(tokens: reading.tokens, resolvedImages: found.images, resolvedDiagrams: found.diagrams,
-                                           resolvedMath: found.math, calloutBlocks: reading.callouts)
+                                           resolvedMath: found.math, calloutBlocks: reading.wholes, alsoHidden: found.hidden)
             }
-            CodeSyntaxStyle.apply(reading.tokens, to: target, style: style)
+            CodeSyntaxStyle.apply(reading.tokens, to: target, style: style, foreground: codeForeground)
             Self.markGlyphs(of: foundMarkers, revealed: reveal, in: target)
             target.endEditing()
         }
@@ -309,7 +330,9 @@ final class ThemedTextView: NSTextView {
         revealed = reveal
         resolvedImages = found.images
         resolvedDiagrams = found.diagrams
+        resolvedTables = found.tables
         resolvedMath = found.math
+        resolvedHidden = found.hidden
         literalBlocks = reading?.literalBlocks ?? []
         adopt(target, in: changed)
         typingAttributes = style.baseAttributes
@@ -318,13 +341,22 @@ final class ThemedTextView: NSTextView {
         lineNumberView?.invalidate()
     }
 
+    /// The color of fenced code no token colors: the page's in Live Preview, the editor's own otherwise.
+    private var codeForeground: NSColor {
+        presentation == .inline ? style.page.codeForeground ?? style.page.foreground : style.foreground
+    }
+
     /// What a pass reads from the text; kept while the text stays the same, so that a pass after a
     /// picture landed, the width changed or the caret moved does not read it again (tokenizing is
     /// more than half of a pass).
     private struct Reading {
         let text: NSString
         let tokens: [MarkdownHighlighter.Token]
-        let callouts: [NSRange]
+        /// What the styling knows of the whole text: its lines as the page lays them out, its callouts.
+        let facts: InlineStyle.Facts
+        /// What reveals as a whole besides fenced blocks: callouts, tables (a table's picture stands
+        /// for all of it), the front matter and the lines the page sets as one text.
+        let wholes: [NSRange]
         let literalBlocks: [NSRange]
         /// The blocks that reveal as a whole, whatever pictures are drawn.
         let blocks: MarkerIndex
@@ -343,13 +375,43 @@ final class ThemedTextView: NSTextView {
         }
         if let reading, reading.text.isEqual(to: text) { return reading }
         lineIndex = LineIndex(text: text)
-        let tokens = MarkdownHighlighter.tokens(in: text)
+        let (tokens, lines) = MarkdownHighlighter.read(text)
         let source = text as NSString
-        let callouts = MarkdownHighlighter.calloutBlocks(in: tokens, text: source).map(\.range)
-        let fresh = Reading(text: source, tokens: tokens, callouts: callouts, literalBlocks: MarkdownHighlighter.literalBlocks(in: tokens),
-                            blocks: MarkerIndex(tokens: tokens, calloutBlocks: callouts), codeBlocks: Self.codeBlocks(in: tokens))
+        let facts = InlineStyle.Facts(tokens: tokens, lines: lines, text: source)
+        // The front matter too: the page's folded block stands for all of it.
+        let wholes = facts.callouts.map(\.range) + Self.tables(in: lines) + facts.joined + [facts.frontMatter].compactMap { $0 }
+        let fresh = Reading(text: source, tokens: tokens, facts: facts, wholes: wholes, literalBlocks: MarkdownHighlighter.literalBlocks(in: tokens),
+                            blocks: MarkerIndex(tokens: tokens, calloutBlocks: wholes), codeBlocks: Self.codeBlocks(in: tokens))
         reading = fresh
         return fresh
+    }
+
+    /// Every table of the lines, from its first line's start to its last line's end: a table reveals
+    /// as a whole, since its picture stands for all of it.
+    private static func tables(in lines: [MarkdownHighlighter.SourceLine]) -> [NSRange] {
+        var tables: [NSRange] = []
+        var start: Int?
+        var end = 0
+        var block = -1
+        var count = 0
+        func close() {
+            if let start, count >= 2 { tables.append(NSRange(location: start, length: end - start)) }
+        }
+        for line in lines {
+            let isTable = [.tableHeader, .tableDelimiter, .tableRow].contains(line.layout.leaf)
+            if isTable, line.layout.block == block, start != nil {
+                end = NSMaxRange(line.range)
+                count += 1
+            } else {
+                close()
+                start = isTable ? line.range.location : nil
+                end = NSMaxRange(line.range)
+                block = isTable ? line.layout.block : -1
+                count = isTable ? 1 : 0
+            }
+        }
+        close()
+        return tables
     }
 
     /// Every fenced code block from its opening fence to its closing one, or to its last line of code
@@ -382,33 +444,22 @@ final class ThemedTextView: NSTextView {
 
     /// The room for text in a line, which bounds the pictures.
     private var textWidth: CGFloat {
-        (textContainer?.size.width ?? 0) - 2 * (textContainer?.lineFragmentPadding ?? 0)
+        let page = textContainer as? PageTextContainer
+        return (textContainer?.size.width ?? 0) - 2 * (textContainer?.lineFragmentPadding ?? 0) - (page?.leading ?? 0) - (page?.trailing ?? 0)
     }
 
-    /// Writes into the text's look what the glyphs and the layout do with it: the markers hidden
-    /// outside `revealed` (`.hiddenMarker`), the list markers drawn as bullets (`.listBullet`) and where
-    /// the revealed lines start and end (`.revealStart`, `.revealEnd`; within `range` when only that
-    /// part is styled). The delegate
-    /// methods at the end of this file read nothing else, so they are right for a text that was edited
-    /// and not styled yet: TextKit makes glyphs and lines again as soon as a character changes, before
-    /// `textDidChange`, and `markers` and `revealed` then still count in the text before the edit.
-    private static func markGlyphs(of markers: MarkerIndex, revealed: NSRange, in storage: NSTextStorage, within range: NSRange? = nil) {
+    /// Writes into the text's look what the glyphs do with it: the markers hidden outside `revealed`
+    /// (`.hiddenMarker`). With the rest of the look (`.pageLine`, `.blockGap`, `.spaceAbove`, `.spacer`,
+    /// `.mathPicture`) it is all the delegate methods at the end of this file read, so they are right
+    /// for a text that was edited and not styled yet: TextKit makes glyphs and lines again as soon as a
+    /// character changes, before `textDidChange`, and `markers` and `revealed` then still count in the
+    /// text before the edit.
+    private static func markGlyphs(of markers: MarkerIndex, revealed: NSRange, in storage: NSTextStorage) {
         let length = storage.length
         for hidden in markers.hidden where NSMaxRange(hidden) <= length {
             for part in InlineStyle.complement(of: revealed, in: hidden) where part.length > 0 {
                 storage.addAttribute(.hiddenMarker, value: true, range: part)
             }
-        }
-        for bullet in markers.bullets where bullet < length {
-            storage.addAttribute(.listBullet, value: true, range: NSRange(location: bullet, length: 1))
-        }
-        let whole = range ?? NSRange(location: 0, length: length)
-        guard revealed.length > 0, NSMaxRange(revealed) <= length else { return }
-        if NSLocationInRange(revealed.location, whole) {
-            storage.addAttribute(.revealStart, value: true, range: NSRange(location: revealed.location, length: 1))
-        }
-        if NSLocationInRange(NSMaxRange(revealed) - 1, whole) {
-            storage.addAttribute(.revealEnd, value: true, range: NSRange(location: NSMaxRange(revealed) - 1, length: 1))
         }
     }
 
@@ -447,12 +498,30 @@ final class ThemedTextView: NSTextView {
         func paragraphStart(before location: Int) -> Int {
             location > 0 ? text.paragraphRange(for: NSRange(location: location - 1, length: 0)).location : 0
         }
+        // A line break the page reads as a space (`.spacer`) breaks no line: the lines it joins are
+        // laid out as one, from the first of them.
+        func joinsNext(_ lineBreak: Int) -> Bool {
+            lineBreak >= 0 && lineBreak < text.length && textStorage.attribute(.spacer, at: lineBreak, effectiveRange: nil) != nil
+                && [0x0A, 0x0D, 0x2028, 0x2029, 0x0085].contains(text.character(at: lineBreak))
+        }
         for range in ranges where range.length > 0 && NSMaxRange(range) <= text.length {
             var start = paragraphStart(before: text.paragraphRange(for: NSRange(location: range.location, length: 0)).location)
-            while start > 0, isHidden(start) {
+            while start > 0, isHidden(start) || joinsNext(start - 1) {
                 start = paragraphStart(before: start)
             }
+            // At the text's start hidden lines have no line before them to be laid out with: they
+            // lead the first line that shows (front matter under its picture, a table that opens the
+            // text), which then starts with them and not where its own text starts.
+            if start > 0 {
+                var leading = NSRange()
+                if textStorage.attribute(.hiddenMarker, at: 0, longestEffectiveRange: &leading, in: NSRange(location: 0, length: start)) != nil, NSMaxRange(leading) >= start {
+                    start = 0
+                }
+            }
             var end = NSMaxRange(text.paragraphRange(for: NSRange(location: NSMaxRange(range) - 1, length: 0)))
+            while end < text.length, joinsNext(end - 1) {
+                end = NSMaxRange(text.paragraphRange(for: NSRange(location: end, length: 0)))
+            }
             var run = NSRange()
             while end < text.length, isHidden(end, &run) {
                 end = NSMaxRange(run)
@@ -476,6 +545,9 @@ final class ThemedTextView: NSTextView {
     private func completeLayout() {
         guard let layoutManager, let textContainer, let textStorage, !inLiveResize, !isSettingWidth else { return }
         awaitsLayout = false
+        defer {
+            if let line = lineToScrollTo { scroll(toLine: line) }
+        }
         guard textStorage.length <= Self.highlightingLimit, textContainer.size.width >= Self.narrowestLayout else { return }
         layoutManager.ensureLayout(for: textContainer)
     }
@@ -500,6 +572,8 @@ final class ThemedTextView: NSTextView {
     var presentation: EditorPresentation = .source {
         didSet {
             guard presentation != oldValue else { return }
+            (layoutManager as? InlineLayoutManager)?.smoothsFonts = !(presentation == .inline && style.typography.isAntialiased)
+            updateLineNumberRuler()
             updateInsets()
             rehighlight()
         }
@@ -567,6 +641,10 @@ final class ThemedTextView: NSTextView {
     }
     /// Opening fence locations of the mermaid blocks drawn as pictures.
     private(set) var resolvedDiagrams: Set<Int> = []
+    /// First-line locations of the tables drawn as pictures.
+    private(set) var resolvedTables: Set<Int> = []
+    /// What the styling hides beyond the tokens' markers (`InlineStyle.Resolved.hidden`).
+    private var resolvedHidden: [NSRange] = []
     private var diagramCache: [DiagramRequest: NSImage?] = [:]
     private var pendingDiagrams: Set<DiagramRequest> = []
     /// Draws one diagram to a bitmap and calls back on the main thread; tests inject their own.
@@ -600,8 +678,6 @@ final class ThemedTextView: NSTextView {
             if revealed != oldValue { setNeedsDisplay(visibleRect) }
         }
     }
-    private var bulletCache: (font: NSFont, glyph: CGGlyph?)?
-
     /// The raw look follows the caret: when it enters another paragraph, the paragraph it left goes
     /// back to the rendered look and the new one to the source look. Not while a drag is still
     /// selecting, and not while the storage is still processing an edit: the layout manager moves
@@ -630,63 +706,78 @@ final class ThemedTextView: NSTextView {
         defer { isRehighlighting = false }
         let ranges = Self.joined([styledLines(around: revealed, reading: reading), styledLines(around: next, reading: reading)])
         revealed = next
-        var found = InlineStyle.Resolved(images: resolvedImages, diagrams: resolvedDiagrams, math: resolvedMath)
-        let inline = InlineStyle(style: style)
+        var found = InlineStyle.Resolved(images: resolvedImages, diagrams: resolvedDiagrams, tables: resolvedTables, math: resolvedMath, hidden: resolvedHidden)
+        let inline = inlineStyle
         for range in ranges {
             let tokens = Array(reading.tokens[Self.tokens(of: reading.tokens, startingIn: range)])
             textStorage.beginEditing()
             textStorage.setAttributes(style.baseAttributes, range: range)
-            let part = inline.apply(tokens, to: textStorage, images: { self.image(for: $0) }, loadedImages: { self.loadedImage(for: $0) },
-                                    diagrams: { self.image(forDiagram: $0) }, math: { self.picture(forMath: $0, display: $1) },
-                                    revealed: next, textWidth: textWidth, range: range)
-            CodeSyntaxStyle.apply(tokens, to: textStorage, style: style)
-            Self.markGlyphs(of: MarkerIndex(tokens: tokens, resolvedImages: part.images, resolvedDiagrams: part.diagrams, resolvedMath: part.math),
-                            revealed: next, in: textStorage, within: range)
+            let part = inline.apply(tokens, facts: reading.facts, to: textStorage, images: { self.image(for: $0) }, loadedImages: { self.loadedImage(for: $0) },
+                                    diagrams: { self.image(forDiagram: $0) }, tables: { self.image(forTable: $0, width: $1) },
+                                    math: { self.picture(forMath: $0, display: $1) }, revealed: next, textWidth: textWidth, range: range)
+            CodeSyntaxStyle.apply(tokens, to: textStorage, style: style, foreground: codeForeground)
+            Self.markGlyphs(of: MarkerIndex(tokens: tokens, resolvedImages: part.images, resolvedDiagrams: part.diagrams, resolvedMath: part.math, alsoHidden: part.hidden),
+                            revealed: next, in: textStorage)
             textStorage.endEditing()
             found.images = found.images.filter { !NSLocationInRange($0, range) }.union(part.images)
             found.diagrams = found.diagrams.filter { !NSLocationInRange($0, range) }.union(part.diagrams)
+            found.tables = found.tables.filter { !NSLocationInRange($0, range) }.union(part.tables)
             found.math = found.math.filter { !NSLocationInRange($0.key, range) }.merging(part.math) { $1 }
+            found.hidden = found.hidden.filter { !NSLocationInRange($0.location, range) } + part.hidden
         }
         resolvedImages = found.images
         resolvedDiagrams = found.diagrams
+        resolvedTables = found.tables
         resolvedMath = found.math
+        resolvedHidden = found.hidden
         markers = MarkerIndex(tokens: reading.tokens, resolvedImages: found.images, resolvedDiagrams: found.diagrams,
-                              resolvedMath: found.math, calloutBlocks: reading.callouts)
+                              resolvedMath: found.math, calloutBlocks: reading.wholes, alsoHidden: found.hidden)
         typingAttributes = style.baseAttributes
         invalidate(ranges)
         completeLayout()
         lineNumberView?.invalidate()
     }
 
-    /// The lines to style again when the reveal covers or uncovers `range`: its paragraphs; the whole
-    /// of a fenced code block, whose colors come from its fence; and, for a table row, the whole table,
-    /// since a row's padding comes from every row's width. The blocks that reveal as one are whole in
-    /// `range` already (`MarkerIndex.revealedRange`), but they pair a fence with a `$$` line as well as
-    /// with a fence, so under a `$$` that is not closed they are not the code blocks.
+    /// The lines to style again when the reveal covers or uncovers `range`: its paragraphs, the line
+    /// before them when they start blank, and the whole of every block these reach into. The blocks
+    /// that reveal as one are whole in `range` already (`MarkerIndex.revealedRange`), but they pair a
+    /// fence with a `$$` line as well as with a fence, so under a `$$` that is not closed they are not
+    /// the code blocks.
     private func styledLines(around range: NSRange, reading: Reading) -> NSRange {
         let text = reading.text
         let clipped = NSIntersectionRange(range, NSRange(location: 0, length: text.length))
         guard clipped.length > 0 else { return NSRange(location: min(range.location, text.length), length: 0) }
         var lines = text.paragraphRange(for: clipped)
-        for block in reading.codeBlocks where block.location < NSMaxRange(lines) && NSIntersectionRange(block, lines).length > 0 {
-            lines = NSUnionRange(lines, text.lineRange(for: block))
+        // The line before a blank one carries the margin the blank lines stand in, and gives it to a
+        // blank line that is revealed. A definition the page does not show stands in that margin too.
+        func isBlank(_ line: NSRange) -> Bool {
+            let facts = reading.facts
+            guard !facts.lines.isEmpty else { return true }
+            let source = facts.lines[facts.line(at: line.location)]
+            return !source.isFrontMatter && [.blank, .other].contains(source.layout.leaf)
         }
-        func isTableLine(at location: Int) -> Bool {
-            let line = text.lineRange(for: NSRange(location: location, length: 0))
-            guard let first = Self.tokens(of: reading.tokens, startingIn: line).first else { return false }
-            switch reading.tokens[first].kind {
-            case .tableRow, .tableDelimiter: return true
-            default: return false
+        if isBlank(text.lineRange(for: NSRange(location: lines.location, length: 0))) {
+            var start = lines.location
+            while start > 0 {
+                let previous = text.lineRange(for: NSRange(location: start - 1, length: 0))
+                start = previous.location
+                if !isBlank(previous) { break }
             }
+            lines = NSUnionRange(NSRange(location: start, length: 0), lines)
         }
-        if isTableLine(at: lines.location) {
-            while lines.location > 0, isTableLine(at: lines.location - 1) {
-                lines = NSUnionRange(text.lineRange(for: NSRange(location: lines.location - 1, length: 0)), lines)
-            }
-        }
-        if isTableLine(at: NSMaxRange(lines) - 1) {
-            while NSMaxRange(lines) < text.length, isTableLine(at: NSMaxRange(lines)) {
-                lines = NSUnionRange(lines, text.lineRange(for: NSRange(location: NSMaxRange(lines), length: 0)))
+        // Every block the lines reach into is styled whole: a fenced block's colors come from its fence
+        // and its picture stands for all of it, a table's too, a callout's box runs from its first line
+        // to its last, and the lines the page sets as one text are laid out as one. One block may lead
+        // into another (the line before a blank one is a block's last).
+        var grown = true
+        while grown {
+            grown = false
+            for block in reading.codeBlocks + reading.blocks.blocks where block.location < NSMaxRange(lines) && NSMaxRange(block) > lines.location {
+                let whole = NSUnionRange(lines, text.lineRange(for: NSIntersectionRange(block, NSRange(location: 0, length: text.length))))
+                if whole != lines {
+                    lines = whole
+                    grown = true
+                }
             }
         }
         return lines
@@ -758,6 +849,8 @@ final class ThemedTextView: NSTextView {
                 }
             }
         }
+        // A loader that answered before it returned has its picture used at once.
+        if let loaded = imageCache[destination] { return loaded }
         return nil
     }
 
@@ -775,12 +868,14 @@ final class ThemedTextView: NSTextView {
 
     /// A diagram in one look, whatever the width.
     private struct DiagramLook: Hashable {
+        let kind: DiagramRequest.Kind
         let source: String
         let theme: Theme
         let dark: Bool
         let scale: CGFloat
 
         init(_ request: DiagramRequest) {
+            kind = request.kind
             source = request.source
             theme = request.theme
             dark = request.dark
@@ -796,9 +891,18 @@ final class ThemedTextView: NSTextView {
     /// together). Meanwhile, and during a live resize, the picture drawn for another width stands
     /// in. Every outcome is cached, misses too, one width per diagram.
     func image(forDiagram source: String) -> NSImage? {
-        let room = (textContainer?.size.width ?? 0) - 2 * (textContainer?.lineFragmentPadding ?? 0)
-        let width = max(Self.diagramWidthStep, (room / Self.diagramWidthStep).rounded(.down) * Self.diagramWidthStep)
-        let request = DiagramRequest(source: source, theme: theme, dark: style.isDark, scale: style.scale, width: width)
+        let width = max(Self.diagramWidthStep, (textWidth / Self.diagramWidthStep).rounded(.down) * Self.diagramWidthStep)
+        return blockImage(DiagramRequest(source: source, theme: theme, dark: style.isDark, scale: style.scale, width: width))
+    }
+
+    /// A table's picture, the page's own table drawn at `width`, the room its paragraph has: a table
+    /// wraps its cells to the width it gets, so the picture is drawn for that very width, and while a
+    /// new one is on its way the last one stands in.
+    func image(forTable source: String, width: CGFloat) -> NSImage? {
+        blockImage(DiagramRequest(kind: .table, source: source, theme: theme, dark: style.isDark, scale: style.scale, width: max(40, width.rounded(.down))))
+    }
+
+    private func blockImage(_ request: DiagramRequest) -> NSImage? {
         if let cached = diagramCache[request] { return cached }
         let look = DiagramLook(request)
         let latest = latestDiagrams[look]
@@ -817,6 +921,8 @@ final class ThemedTextView: NSTextView {
                 }
             }
         }
+        // A renderer that answered before it returned has its picture used at once.
+        if let drawn = diagramCache[request] { return drawn }
         return latest
     }
 
@@ -824,7 +930,7 @@ final class ThemedTextView: NSTextView {
     /// and the text, laid out only where it showed during the resize, is laid out whole.
     override func viewDidEndLiveResize() {
         super.viewDidEndLiveResize()
-        if presentation == .inline, !resolvedDiagrams.isEmpty {
+        if presentation == .inline, !resolvedDiagrams.isEmpty || !resolvedTables.isEmpty {
             rehighlight()
         }
         completeLayout()
@@ -846,6 +952,7 @@ final class ThemedTextView: NSTextView {
                 if picture != nil { self.scheduleRehighlight() }
             }
         }
+        if let drawn = mathCache[request] { return drawn }
         return nil
     }
 
@@ -881,26 +988,59 @@ final class ThemedTextView: NSTextView {
 
     /// Fits Live Preview's pictures (images, diagrams, formulas) to the text width again.
     private func refitPictures() {
-        if presentation == .inline, !resolvedImages.isEmpty || !resolvedDiagrams.isEmpty || !resolvedMath.isEmpty {
+        if presentation == .inline, !resolvedImages.isEmpty || !resolvedDiagrams.isEmpty || !resolvedTables.isEmpty || !resolvedMath.isEmpty {
             rehighlight()
         }
     }
 
+    /// With the readable column, Live Preview's text sits where the theme's page has it
+    /// (`InlineLayout.column`): the same left edge, width and room above, so a paragraph wraps at the
+    /// same words in both and stays where it is when the mode changes. Otherwise 16 points all around.
+    ///
+    /// The view's inset is the same on both sides of the container, and nothing is drawn outside the
+    /// container. Without line numbers the column is as far from one edge as from the other, and the
+    /// inset is that. With them the page has its gutter on the left, 4.5 em where the numbers stand:
+    /// the container starts where the gutter does, and its lines are laid out the rest of the way in
+    /// (`PageTextContainer`).
     private func updateInsets() {
-        let inset = presentation == .inline && readableWidth ? InlineLayout.horizontalInset(viewWidth: bounds.width) : 16
-        if textContainerInset.width != inset {
-            textContainerInset = NSSize(width: inset, height: textContainerInset.height)
+        var inset = NSSize(width: 16, height: 16)
+        var leading: CGFloat = 0
+        var trailing: CGFloat = 0
+        let padding = textContainer?.lineFragmentPadding ?? 0
+        let gutter = CGFloat(PageTypography.lineNumberGutter) * style.body.pointSize
+        if presentation == .inline {
+            if readableWidth {
+                let column = InlineLayout.column(viewWidth: bounds.width, typography: style.typography, scale: style.scale, lineNumbers: showsLineNumbers)
+                let right = max(0, bounds.width - column.x - column.width)
+                let edge = showsLineNumbers ? max(0, column.x - gutter) : column.x
+                inset = NSSize(width: max(0, min(edge, right) - padding), height: column.top)
+                leading = max(0, column.x - inset.width - padding)
+                trailing = max(0, right - inset.width - padding)
+            } else if showsLineNumbers {
+                inset.width = 4
+                leading = max(0, gutter - inset.width - padding)
+                trailing = 16 - inset.width
+            }
+        }
+        if let page = textContainer as? PageTextContainer {
+            page.leading = leading
+            page.trailing = trailing
+        }
+        if textContainerInset != inset {
+            textContainerInset = inset
         }
     }
 
-    /// The bullet glyph of `font`, if it has one.
-    private func bulletGlyph(for font: NSFont) -> CGGlyph? {
-        if let bulletCache, bulletCache.font == font { return bulletCache.glyph }
-        var character: UniChar = 0x2022
-        var glyph = CGGlyph(0)
-        let found = CTFontGetGlyphsForCharacters(font as CTFont, &character, &glyph, 1)
-        bulletCache = (font, found ? glyph : nil)
-        return bulletCache?.glyph
+    /// Live Preview draws the page's line numbers left of the text's lines, where no line is laid
+    /// out: what the text system asks to draw again for its lines reaches over there too, or a number
+    /// would stay where its line was.
+    override func setNeedsDisplay(_ rect: NSRect, avoidAdditionalLayout flag: Bool) {
+        var rect = rect
+        if presentation == .inline, showsLineNumbers, rect.minX > 0 {
+            rect.size.width += rect.minX
+            rect.origin.x = 0
+        }
+        super.setNeedsDisplay(rect, avoidAdditionalLayout: flag)
     }
 
     /// A click on a drawn task box toggles it instead of moving the caret.
@@ -912,17 +1052,32 @@ final class ThemedTextView: NSTextView {
         super.mouseDown(with: event)
     }
 
-    /// The `[ ]` under `point` (view coordinates) while its brackets are hidden; nil on revealed lines.
+    /// The `[ ]` whose drawn checkbox is under `point` (view coordinates); nil on revealed lines, which
+    /// show the source. The box stands left of its item's text, where no character is, so it is found
+    /// from the line on screen at that height and the marker its paragraph carries.
     func taskBox(at point: NSPoint) -> NSRange? {
         guard presentation == .inline, let layoutManager, let textContainer, let textStorage, textStorage.length > 0 else { return nil }
-        let local = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
-        let index = layoutManager.characterIndex(for: local, in: textContainer, fractionOfDistanceBetweenInsertionPoints: nil)
-        guard index < textStorage.length else { return nil }
-        var box = NSRange()
-        let whole = NSRange(location: 0, length: textStorage.length)
-        guard textStorage.attribute(.taskBox, at: index, longestEffectiveRange: &box, in: whole) != nil,
-              box.length == 3, !NSLocationInRange(box.location, revealed) else { return nil }
-        return box
+        let origin = textContainerOrigin
+        let local = NSPoint(x: point.x - origin.x, y: point.y - origin.y)
+        let glyph = layoutManager.glyphIndex(for: NSPoint(x: textContainer.size.width / 2, y: local.y), in: textContainer)
+        guard glyph < layoutManager.numberOfGlyphs else { return nil }
+        var glyphs = NSRange()
+        let rect = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &glyphs)
+        let used = layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+        let first = layoutManager.characterIndexForGlyph(at: glyphs.location)
+        guard used.minY <= local.y, local.y <= used.maxY, first < textStorage.length, !NSLocationInRange(first, revealed),
+              let marker = textStorage.attribute(.listMarker, at: first, effectiveRange: nil) as? ListMarker, case .task = marker.kind,
+              let offset = marker.boxOffset else { return nil }
+        let text = textStorage.mutableString
+        let paragraph = text.paragraphRange(for: NSRange(location: first, length: 0))
+        // Only the item's first line on screen has the box.
+        guard glyphs.location == 0 || layoutManager.characterIndexForGlyph(at: glyphs.location - 1) < paragraph.location
+                || layoutManager.lineFragmentRect(forGlyphAt: glyphs.location - 1, effectiveRange: nil).minY < rect.minY else { return nil }
+        let baseline = rect.minY + layoutManager.location(forGlyphAt: glyphs.location).y
+        let box = InlineLayoutManager.taskBox(of: marker, columnLeft: rect.minX + textContainer.lineFragmentPadding, baseline: baseline, style: style)
+        let range = NSRange(location: paragraph.location + offset, length: 3)
+        guard box.insetBy(dx: -3, dy: -3).contains(local), NSMaxRange(range) <= text.length, text.character(at: range.location) == 0x5B else { return nil }
+        return range
     }
 
     /// Flips `[ ]`/`[x]` through the undoable change path; the caret stays where it is.
@@ -935,15 +1090,61 @@ final class ThemedTextView: NSTextView {
         didChangeText()
     }
 
-    /// Plain click: put the caret there, which reveals the line. ⌘-click: open the destination.
+    /// Opens what a link in Live Preview leads to; tests put their own in its place.
+    var opensLink: ((URL) -> Void)?
+
+    /// A click on a rendered link follows it, as on the page: a destination opens (`LinkOpener`), a
+    /// link into the document (`#heading`, a footnote's number) scrolls there. Only rendered text has
+    /// links; the caret's own line is source, where a click puts the caret. ⌥-click puts the caret
+    /// into a rendered link's text instead, which reveals its line.
     override func clicked(onLink link: Any, at charIndex: Int) {
         let destination = (link as? String) ?? (link as? URL)?.absoluteString ?? ""
-        if NSApp.currentEvent?.modifierFlags.contains(.command) == true, !destination.hasPrefix("#"),
-           let url = URL(string: destination, relativeTo: baseURL)?.absoluteURL {
-            LinkOpener.open(url, from: baseURL, attachments: attachmentSearch, in: window)
-        } else {
+        if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
             setSelectedRange(NSRange(location: charIndex, length: 0))
+        } else if destination.hasPrefix("#") {
+            scroll(toAnchor: String(destination.dropFirst()))
+        } else if let url = URL(string: destination, relativeTo: baseURL)?.absoluteURL {
+            if let opensLink {
+                opensLink(url)
+            } else {
+                LinkOpener.open(url, from: baseURL, attachments: attachmentSearch, in: window)
+            }
         }
+    }
+
+    /// Scrolls to what an in-page link names, when the text has it. A footnote that is not written at
+    /// the text's end, where the page sets the footnotes, shows nothing where it is written: the
+    /// caret goes to it, which shows its source.
+    func scroll(toAnchor anchor: String) {
+        let name = anchor.removingPercentEncoding ?? anchor
+        guard let line = line(ofAnchor: name) else { return }
+        if name.hasPrefix("fn-"), let reading, reading.facts.lines.indices.contains(line), reading.facts.lines[line].layout.leaf == .other {
+            setSelectedRange(NSRange(location: reading.facts.lines[line].range.location, length: 0))
+            scrollRangeToVisible(selectedRange())
+            return
+        }
+        scroll(toLine: Double(line))
+    }
+
+    /// The 0-based line the page's element with the id `name` comes from: a footnote's definition
+    /// (`fn-label`) or first reference (`fnref-label`), or the heading with that id (GitHub's slug of
+    /// its text, a taken one counted on: `HeadingAnchors`).
+    func line(ofAnchor name: String) -> Int? {
+        let text = string as NSString
+        let footnoteAnchors: [(String, MarkdownHighlighter.Token.Kind)] = [("fnref-", .footnoteReference), ("fn-", .footnoteDefinition)]
+        for (prefix, kind) in footnoteAnchors where name.hasPrefix(prefix) {
+            let label = MarkdownHighlighter.normalized(label: String(name.dropFirst(prefix.count)))
+            let tokens = reading?.tokens ?? MarkdownHighlighter.tokens(in: string)
+            // `[^label]` or `[^label]:`
+            let closing = kind == .footnoteReference ? 1 : 2
+            if let token = tokens.first(where: { $0.kind == kind && $0.range.length > 2 + closing
+                && MarkdownHighlighter.normalized(label: text.substring(with: NSRange(location: $0.range.location + 2, length: $0.range.length - 2 - closing))) == label }) {
+                return lineIndex.line(at: token.range.location)
+            }
+        }
+        let headings = MarkdownOutline.headings(in: string)
+        let ids = HeadingAnchors.ids(for: headings.map(\.text))
+        return zip(headings, ids).first { $0.1 == name }.map { $0.0.line - 1 }
     }
 
     // MARK: Pasted and dropped attachments
@@ -1184,6 +1385,40 @@ final class ThemedTextView: NSTextView {
         setSelectedRange(edit.selection)
     }
 
+    // MARK: Formatting commands
+
+    /// Format ▸ …: the command's one edit (`FormattingCommands`), through the path the pairing edits take.
+    func perform(_ command: FormattingCommands.Command) {
+        guard isEditable, !hasMarkedText(), let edit = FormattingCommands.edit(command, in: currentText, selection: selectedRange()) else { return }
+        apply(formatting: edit)
+    }
+
+    /// An address pasted over a selection makes the selection a link to it.
+    override func paste(_ sender: Any?) {
+        if !pasteLink(from: .general) { super.paste(sender) }
+    }
+
+    /// Links the selection to the address `pasteboard` holds as text. False, and nothing done, without
+    /// a selection or an address, and for files and pictures, which paste as attachments.
+    @discardableResult
+    func pasteLink(from pasteboard: NSPasteboard) -> Bool {
+        guard isEditable, !hasMarkedText(), selectedRange().length > 0, pasteboard.availableType(from: Self.attachmentPasteboardTypes) == nil,
+              let address = pasteboard.string(forType: .string),
+              let edit = FormattingCommands.linkPaste(address, in: currentText, selection: selectedRange()) else { return false }
+        apply(formatting: edit)
+        return true
+    }
+
+    /// One undo step, apart from what was typed before and what is typed after: the text view takes an
+    /// insertion next to the last typed character for more typing, and undid both together.
+    private func apply(formatting edit: AutoPairing.Edit) {
+        pairing.textChanged(in: edit.range, replacementLength: (edit.replacement as NSString).length)
+        breakUndoCoalescing()
+        apply(edit)
+        breakUndoCoalescing()
+        scrollRangeToVisible(selectedRange())
+    }
+
     // MARK: Up and down
 
     /// Where ↑ and ↓ keep the caret, from the text container's left edge, while one follows another;
@@ -1317,6 +1552,14 @@ final class ThemedTextView: NSTextView {
         text.getLineStart(&lineStart, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: first, length: 0))
         // Where the line on screen ends: at the line break, or before it where the text wraps.
         let shown = NSMaxRange(layoutManager.characterRange(forGlyphRange: line.glyphs, actualGlyphRange: nil))
+        // A line on screen holds several lines of the text where the page joins them (their breaks are
+        // blanks): it ends with the last of them.
+        while contentsEnd < shown, contentsEnd < text.length, textStorage?.attribute(.spacer, at: contentsEnd, effectiveRange: nil) != nil {
+            var lineEnd = 0
+            text.getLineStart(nil, end: &lineEnd, contentsEnd: nil, for: NSRange(location: contentsEnd, length: 0))
+            guard lineEnd > contentsEnd, lineEnd < text.length else { break }
+            text.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: lineEnd, length: 0))
+        }
         let wraps = shown < contentsEnd
         let end = wraps ? shown : contentsEnd
         var fraction: CGFloat = 0
@@ -1383,6 +1626,23 @@ final class ThemedTextView: NSTextView {
         let y = clipView.bounds.origin.y - textContainerInset.height
         guard y > 0, layoutManager.numberOfGlyphs > 0 else { return 0 }
         let glyphIndex = layoutManager.glyphIndex(for: NSPoint(x: 0, y: y), in: textContainer)
+        var glyphs = NSRange()
+        let used = layoutManager.lineFragmentUsedRect(forGlyphAt: glyphIndex, effectiveRange: &glyphs)
+        // In the room under a line (Live Preview keeps the page's margins there, and its blank lines
+        // have no height): the next line that has some is the one at the top.
+        if y >= used.maxY, used.height > 0 || NSMaxRange(glyphs) < layoutManager.numberOfGlyphs {
+            var next = NSMaxRange(glyphs)
+            while next < layoutManager.numberOfGlyphs {
+                var following = NSRange()
+                let rect = layoutManager.lineFragmentUsedRect(forGlyphAt: next, effectiveRange: &following)
+                if rect.height > 0 || following.length == 0 { break }
+                next = NSMaxRange(following)
+            }
+            if next < layoutManager.numberOfGlyphs {
+                let shown = Self.firstShownCharacter(from: layoutManager.characterIndexForGlyph(at: next), in: textStorage)
+                return Double(lineIndex.line(at: shown))
+            }
+        }
         let characterIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
         let line = lineIndex.line(at: characterIndex)
         let rect = boundingRect(ofLine: line)
@@ -1390,10 +1650,28 @@ final class ThemedTextView: NSTextView {
         return Double(line) + fraction
     }
 
+    /// `index`, or the first character after it that shows when hidden markers stand there: a line on
+    /// screen starts with the next paragraph's hidden markers only when nothing else is left of it.
+    private static func firstShownCharacter(from index: Int, in storage: NSTextStorage?) -> Int {
+        guard let storage else { return index }
+        var shown = index
+        while shown < storage.length - 1, storage.attribute(.hiddenMarker, at: shown, effectiveRange: nil) != nil { shown += 1 }
+        return shown
+    }
+
+    /// A line asked for while the view had no size to scroll in (its window is still opening, with
+    /// `uncial --line`): `completeLayout()` goes there once the text is laid out at its size.
+    private var lineToScrollTo: Double?
+
     /// Scrolls so the fractional 0-based `line` sits at the top edge.
     func scroll(toLine line: Double) {
         guard let scrollView = enclosingScrollView else { return }
         let clipView = scrollView.contentView
+        guard clipView.bounds.height > 0 else {
+            lineToScrollTo = line
+            return
+        }
+        lineToScrollTo = nil
         let whole = min(max(Int(line.rounded(.down)), 0), lineIndex.count - 1)
         let rect = boundingRect(ofLine: whole)
         let fraction = min(max(line - Double(whole), 0), 1)
@@ -1418,16 +1696,21 @@ final class ThemedTextView: NSTextView {
             let glyph = layoutManager.glyphIndexForCharacter(at: characters.location)
             return layoutManager.lineFragmentRect(forGlyphAt: min(glyph, layoutManager.numberOfGlyphs - 1), effectiveRange: nil)
         }
-        let glyphs = layoutManager.glyphRange(forCharacterRange: characters, actualCharacterRange: nil)
+        // The markers a line starts with are laid out at the end of the line before, which is not this
+        // line's place: a heading was found a line too high.
+        var first = characters.location
+        while first < NSMaxRange(characters) - 1, textStorage?.attribute(.hiddenMarker, at: first, effectiveRange: nil) != nil { first += 1 }
+        let glyphs = layoutManager.glyphRange(forCharacterRange: NSRange(location: first, length: NSMaxRange(characters) - first), actualCharacterRange: nil)
         return layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
     }
 }
 
 extension ThemedTextView: NSLayoutManagerDelegate {
-    /// Hides markers (zero-width `.null` glyphs), draws list markers as bullets and makes a formula's
-    /// anchor a control glyph, as the text's look says (`.hiddenMarker`, `.listBullet`, `.mathPicture`;
-    /// see `markGlyphs`). Works only from the arrays it is handed and from the text's attributes: any
-    /// glyph-tree query here throws "reentrant glyph generation problem" (probed 2026-09-15).
+    /// Hides markers (zero-width `.null` glyphs) and makes a control glyph of every character that
+    /// stands for something of a width of its own: a picture's anchor, a blank (`.spacer`), as the
+    /// text's look says (`.hiddenMarker`, `.mathPicture`, `.spacer`; see `markGlyphs`). Works only from
+    /// the arrays it is handed and from the text's attributes: any glyph-tree query here throws
+    /// "reentrant glyph generation problem" (probed 2026-09-15).
     func layoutManager(_ layoutManager: NSLayoutManager, shouldGenerateGlyphs glyphs: UnsafePointer<CGGlyph>, properties: UnsafePointer<NSLayoutManager.GlyphProperty>, characterIndexes: UnsafePointer<Int>, font: NSFont, forGlyphRange glyphRange: NSRange) -> Int {
         guard presentation == .inline, glyphRange.length > 0, let textStorage else { return 0 }
         let count = glyphRange.length
@@ -1435,26 +1718,25 @@ extension ThemedTextView: NSLayoutManagerDelegate {
         let span = NSRange(location: first, length: characterIndexes[count - 1] - first + 1)
         guard NSMaxRange(span) <= textStorage.length else { return 0 }
         let hidden = Self.stretches(of: .hiddenMarker, in: span, of: textStorage)
-        let bullets = Self.stretches(of: .listBullet, in: span, of: textStorage)
-        let anchors = Self.stretches(of: .mathPicture, in: span, of: textStorage)
-        guard !hidden.isEmpty || !bullets.isEmpty || !anchors.isEmpty else { return 0 }
-        let bullet = bullets.isEmpty ? nil : bulletGlyph(for: font)
-        var newGlyphs = Array(UnsafeBufferPointer(start: glyphs, count: count))
+        let pictures = Self.stretches(of: .mathPicture, in: span, of: textStorage)
+        let blanks = Self.stretches(of: .spacer, in: span, of: textStorage)
+        guard !hidden.isEmpty || !pictures.isEmpty || !blanks.isEmpty else { return 0 }
         var newProperties = Array(UnsafeBufferPointer(start: properties, count: count))
         func holds(_ stretches: [NSRange], _ character: Int) -> Bool {
             stretches.contains { NSLocationInRange(character, $0) }
         }
         for index in 0..<count {
             let character = characterIndexes[index]
-            if holds(anchors, character) {
+            // A blank and a picture's anchor show wherever they stand: on a marker (a backtick is a
+            // code box's padding), in a block that is hidden whole under its picture (a diagram's
+            // closing fence). What the page does not show at all carries neither (`InlineStyle`).
+            if holds(blanks, character) || holds(pictures, character) {
                 newProperties[index] = .controlCharacter
             } else if holds(hidden, character) {
                 newProperties[index] = .null
-            } else if let bullet, holds(bullets, character) {
-                newGlyphs[index] = bullet
             }
         }
-        layoutManager.setGlyphs(newGlyphs, properties: newProperties, characterIndexes: characterIndexes, font: font, forGlyphRange: glyphRange)
+        layoutManager.setGlyphs(glyphs, properties: newProperties, characterIndexes: characterIndexes, font: font, forGlyphRange: glyphRange)
         return count
     }
 
@@ -1472,49 +1754,69 @@ extension ThemedTextView: NSLayoutManagerDelegate {
         return found
     }
 
-    /// A formula's anchor is a control glyph laid out as whitespace of the picture's width…
+    /// A picture's anchor and a blank are control glyphs laid out as whitespace of their width…
     func layoutManager(_ layoutManager: NSLayoutManager, shouldUse action: NSLayoutManager.ControlCharacterAction, forControlCharacterAt charIndex: Int) -> NSLayoutManager.ControlCharacterAction {
-        mathPicture(at: charIndex) != nil ? .whitespace : action
+        boxWidth(at: charIndex) != nil ? .whitespace : action
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager, boundingBoxForControlGlyphAt glyphIndex: Int, for textContainer: NSTextContainer, proposedLineFragment proposedRect: NSRect, glyphPosition: NSPoint, characterIndex charIndex: Int) -> NSRect {
-        NSRect(origin: glyphPosition, size: mathPicture(at: charIndex)?.size ?? NSSize(width: 0, height: proposedRect.height))
+        NSRect(origin: glyphPosition, size: NSSize(width: boxWidth(at: charIndex) ?? 0, height: proposedRect.height))
     }
 
-    /// …and its line grows to hold the picture above and below the baseline, since the box's own
-    /// height is ignored (probed 2026-09-16); the lines after follow. The first and the last line on
-    /// screen of the revealed lines (`.revealStart`, `.revealEnd`) get the room for the band behind them
-    /// (`InlineStyle.revealRoom`) outside their used rect, which the caret spans: paragraph spacing
-    /// would not do, since TextKit 1 applies none before the text's first paragraph and none after a
-    /// line whose fragment also holds the next paragraph's hidden markers (probed 2026-09-26).
+    /// The width the character at `index` is laid out with when it stands for a picture or a blank.
+    private func boxWidth(at index: Int) -> CGFloat? {
+        guard let textStorage, index < textStorage.length else { return nil }
+        if let blank = textStorage.attribute(.spacer, at: index, effectiveRange: nil) as? NSNumber { return CGFloat(blank.doubleValue) }
+        return (textStorage.attribute(.mathPicture, at: index, effectiveRange: nil) as? MathPicture)?.advance
+    }
+
+    /// …and a line is laid out as CSS lays its line box out, from what its characters carry: the
+    /// block's line height with the font centered in it (`.pageLine`, read at the line's first
+    /// character; the markers of the next paragraph, hidden at this line's end, do not count), grown
+    /// where a picture stands higher above the baseline or lower under it; above it the room its block
+    /// keeps there (`.spaceAbove`), under it the block's own room, the page's margin to the next block
+    /// (`.blockGap`) and a revealed paragraph's picture (`.inlineImage`). The used rect is the line box.
+    /// Paragraph spacing would not do: TextKit 1 applies none before the text's first paragraph and none
+    /// after a line whose fragment also holds the next paragraph's hidden markers (probed 2026-09-26),
+    /// which is where pictures under a paragraph used to land on its text.
     func layoutManager(_ layoutManager: NSLayoutManager, shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<NSRect>, lineFragmentUsedRect: UnsafeMutablePointer<NSRect>, baselineOffset: UnsafeMutablePointer<CGFloat>, in textContainer: NSTextContainer, forGlyphRange glyphRange: NSRange) -> Bool {
         guard presentation == .inline, let textStorage else { return false }
         let characters = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
-        guard characters.length > 0, NSMaxRange(characters) <= textStorage.length else { return false }
-        var above: CGFloat = 0
-        var below: CGFloat = 0
+        guard characters.length > 0, NSMaxRange(characters) <= textStorage.length,
+              let line = textStorage.attribute(.pageLine, at: characters.location, effectiveRange: nil) as? PageLine else { return false }
+        var above = line.baseline
+        var below = line.height - line.baseline
         for anchor in Self.stretches(of: .mathPicture, in: characters, of: textStorage) {
-            guard let picture = mathPicture(at: anchor.location) else { continue }
-            above = max(above, picture.baseline + InlineStyle.mathGap)
-            below = max(below, picture.size.height - picture.baseline + InlineStyle.mathGap)
+            // A picture of text (an emoji, a footnote's number) is a glyph as far as the line goes.
+            guard let picture = textStorage.attribute(.mathPicture, at: anchor.location, effectiveRange: nil) as? MathPicture, !picture.isText else { continue }
+            // As the page's line holds an `<img>` or a formula: what it shows, standing on the baseline.
+            above = max(above, picture.above)
+            below = max(below, picture.below)
         }
-        let extraAbove = max(0, above - baselineOffset.pointee)
-        let extraBelow = max(0, below - (lineFragmentRect.pointee.height - baselineOffset.pointee))
-        let startsReveal = !Self.stretches(of: .revealStart, in: characters, of: textStorage).isEmpty
-        let endsReveal = !Self.stretches(of: .revealEnd, in: characters, of: textStorage).isEmpty
-        let room = startsReveal || endsReveal ? InlineStyle(style: style).revealRoom : 0
-        let roomAbove = startsReveal ? room : 0
-        let roomBelow = endsReveal ? room : 0
-        guard extraAbove > 0 || extraBelow > 0 || roomAbove > 0 || roomBelow > 0 else { return false }
-        lineFragmentRect.pointee.size.height += extraAbove + extraBelow + roomAbove + roomBelow
-        lineFragmentUsedRect.pointee.size.height += extraAbove + extraBelow
-        lineFragmentUsedRect.pointee.origin.y += roomAbove
-        baselineOffset.pointee += extraAbove + roomAbove
+        // Raised and lowered text has a line box of its own, which the line holds.
+        for stretch in Self.stretches(of: .lineReach, in: characters, of: textStorage) {
+            guard let reach = textStorage.attribute(.lineReach, at: stretch.location, effectiveRange: nil) as? LineReach else { continue }
+            above = max(above, reach.above)
+            below = max(below, reach.below)
+        }
+        var top: CGFloat = 0
+        if let stretch = Self.stretches(of: .spaceAbove, in: characters, of: textStorage).first,
+           let space = textStorage.attribute(.spaceAbove, at: stretch.location, effectiveRange: nil) as? NSNumber {
+            top = CGFloat(space.doubleValue)
+        }
+        var under: CGFloat = 0
+        if let stretch = Self.stretches(of: .blockGap, in: characters, of: textStorage).first,
+           let gap = textStorage.attribute(.blockGap, at: stretch.location, effectiveRange: nil) as? BlockGap {
+            under += gap.height
+        }
+        if let stretch = Self.stretches(of: .inlineImage, in: characters, of: textStorage).first,
+           let image = textStorage.attribute(.inlineImage, at: stretch.location, effectiveRange: nil) as? InlineImage {
+            under += image.size.height + InlineStyle.imageGap
+        }
+        lineFragmentRect.pointee.size.height = top + above + below + under
+        lineFragmentUsedRect.pointee.origin.y = lineFragmentRect.pointee.origin.y + top
+        lineFragmentUsedRect.pointee.size.height = above + below
+        baselineOffset.pointee = top + above
         return true
-    }
-
-    private func mathPicture(at index: Int) -> MathPicture? {
-        guard let textStorage, index < textStorage.length else { return nil }
-        return textStorage.attribute(.mathPicture, at: index, effectiveRange: nil) as? MathPicture
     }
 }

@@ -11,14 +11,17 @@ import Testing
         return view
     }
 
+    /// The divider goes to the ratio's place, to the pixel the screen has there: on a Retina screen a
+    /// split view sets its panes at half points, on others at whole ones.
     @Test func entersTheTwoPaneStateAtTheRatio() {
         let half = panes()
-        #expect(half.leading.frame.width == 500)
-        #expect(half.trailing.frame.width == 499)
-        #expect(half.trailing.frame.minX == 501)
+        #expect(abs(half.leading.frame.width - 500) <= 0.5)
+        #expect(abs(half.trailing.frame.width - 499) <= 0.5)
+        #expect(half.trailing.frame.minX == half.leading.frame.width + half.dividerThickness)
+        #expect(half.trailing.frame.maxX == 1000)
         let third = panes(ratio: 0.3)
-        #expect(third.leading.frame.width == 300)
-        #expect(third.trailing.frame.width == 699)
+        #expect(abs(third.leading.frame.width - 300) <= 0.5)
+        #expect(abs(third.trailing.frame.width - 699) <= 0.5)
     }
 
     @Test func aSinglePaneFillsTheWidth() {

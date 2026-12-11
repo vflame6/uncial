@@ -13,9 +13,10 @@ public enum HTMLDocument {
     /// `lineNumbers` turns on the source-line gutter (needs `data-line` labels from `SourcePositions.annotate`).
     /// `contentSecurityPolicy` goes first in the head, ahead of anything it governs. `appearance` fixes
     /// the page to light or dark (`Stylesheet.css(for:appearance:)`); by default it follows its view.
-    /// `systemColors` replaces WebKit's system colors for other browsers (`Stylesheet.css(for:appearance:systemColors:)`).
+    /// `systemColors` replaces WebKit's system colors for other browsers (`Stylesheet.css(for:appearance:systemColors:custom:)`),
+    /// and `customCSS`, the user's own stylesheet, follows the theme's rules.
     public static func wrap(body: String, title: String, theme: Theme = .default, lineNumbers: Bool = false, contentSecurityPolicy: String? = nil,
-                            appearance: PageAppearance = .system, systemColors: SystemColors? = nil) -> String {
+                            appearance: PageAppearance = .system, systemColors: SystemColors? = nil, customCSS: String = "") -> String {
         """
         <!DOCTYPE html>
         <html data-theme="\(theme.rawValue)"\(lineNumbers ? " class=\"line-numbers\"" : "")>
@@ -25,7 +26,7 @@ public enum HTMLDocument {
         <meta name="color-scheme" content="\(appearance == .system ? "light dark" : appearance.rawValue)">
         <title>\(HTMLEscaping.escape(title))</title>
         <style>
-        \(Stylesheet.css(for: theme, appearance: appearance, systemColors: systemColors))
+        \(Stylesheet.css(for: theme, appearance: appearance, systemColors: systemColors, custom: customCSS))
         </style>
         </head>
         <body>

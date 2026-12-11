@@ -48,6 +48,9 @@ enum LinkOpener {
     /// Opens `url` per `action(for:from:attachments:)`, asking on a sheet over `window` (or in an
     /// app-modal alert without one) where it has to.
     static func open(_ url: URL, from directory: URL? = nil, attachments: AttachmentSearch = .direct, in window: NSWindow? = nil) {
+        // Hosting the unit tests, the app hands nothing to the user's browser or other applications;
+        // tests of what a link does give `perform` a workspace of their own.
+        guard !TestHost.isRunning else { return }
         perform(action(for: url, from: directory, attachments: attachments), in: window, workspace: NSWorkspace.shared) { question, window, answer in
             ask(question, in: window, answer: answer)
         }
@@ -79,6 +82,11 @@ enum LinkOpener {
         case .open(let url):
             _ = workspace.open(url)
         case .openDocument(let url):
+            // A Markdown name whose type the system gives to another app's declaration (`.qmd`, `.rmd`).
+            guard !DocumentOpener.needsMarkdownType(url, in: NSDocumentController.shared) else {
+                DocumentOpener.open(url)
+                return
+            }
             NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
                 if error != nil {
                     _ = workspace.open(url)
@@ -116,7 +124,7 @@ enum LinkOpener {
         alert.messageText = question.message
         alert.informativeText = question.detail
         alert.addButton(withTitle: question.confirmTitle)
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: String(localized: "Cancel"))
         if let window, window.isVisible, window.attachedSheet == nil {
             alert.beginSheetModal(for: window) { answer($0 == .alertFirstButtonReturn) }
         } else {

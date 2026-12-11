@@ -1,26 +1,25 @@
 import AppKit
 import UncialCore
 
-/// Draws the inline presentation's block decorations behind the text: a rounded background
-/// across a fenced code block, a left border per quote level, a rule line, a divider under an h1
-/// or h2, a tinted box per callout level with the callout's icon and default title. Driven by the
-/// `.blockDecoration` paragraph attribute (and `.calloutTitle`), so it needs no NSTextBlock and adds no
-/// padding. Also draws the pictures: images under their paragraph, formulas on their anchor glyph;
-/// and a tinted band behind the revealed lines (the caret's, in the source look).
+/// Draws what the inline presentation paints itself, as the rendered page has it: behind a paragraph
+/// the bars of its quotes, the boxes of its callouts and its own box (a code block's, with the theme's
+/// border), rule or heading divider (`.blockDecoration`); the rounded boxes of inline code (`.codeBox`);
+/// list markers left of their items (`.listMarker`: discs, circles, squares, numbers, checkboxes); a
+/// callout's icon and default title (`.calloutTitle`); a footnote's ↩ after its last word
+/// (`.trailingText`); the page's line numbers left of the column (`.lineNumber`); the pictures that
+/// stand for images, formulas, tables, diagrams, emoji and footnote numbers on their anchor characters
+/// (`.mathPicture`), and a revealed paragraph's picture under it (`.inlineImage`); and a tinted band
+/// behind the revealed lines (the caret's, in the source look).
+///
+/// A line's rect is `ThemedTextView`'s doing (see its layout delegate): above the line box the room
+/// that belongs to the block (`.spaceAbove`), the line box itself, which is the used rect, and under
+/// it the block's own room and the page's margin (`.blockGap`).
 final class InlineLayoutManager: NSLayoutManager {
-    static let cornerRadius: CGFloat = 6
-    static let borderWidth: CGFloat = 3
-
-    var codeBackground: NSColor = .clear
-    var lineColor: NSColor = .clear
-    var accent: NSColor = .clear
-    /// The divider under a rendered h1 or h2.
-    var separatorColor: NSColor = .clear
+    /// The page's colors and measures (`EditorStyle`), set by the view with every style.
+    var style = EditorStyle(theme: .default, isDark: false)
     /// The callout colors per role: the box is the color at 10%, icon and title the color itself.
     var calloutColors: [Callouts.Role: NSColor] = [:]
-    var calloutTitleFont = NSFont.systemFont(ofSize: 15, weight: .semibold)
-    var calloutIconSize: CGFloat = InlineStyle.calloutIconSize
-    /// The paragraphs whose markers are shown; a rule there gives way to its raw text.
+    /// The paragraphs whose markers are shown; they are drawn as source, without decorations.
     var revealed = NSRange(location: 0, length: 0)
     /// The band behind the revealed lines, and its room above and below their text.
     var revealBackground: NSColor = .clear
@@ -28,6 +27,12 @@ final class InlineLayoutManager: NSLayoutManager {
     /// Told of every picture about to be drawn: one from a file gets its bitmap then, if it has none
     /// (`LocalPictures`).
     var willDrawPicture: ((NSImage) -> Void)?
+    /// Off where the page has `-webkit-font-smoothing: antialiased` (the macOS theme): its glyphs are
+    /// drawn without the stem darkening AppKit adds, which reads as a heavier weight next to the page.
+    var smoothsFonts = true
+
+    private var scale: CGFloat { style.scale }
+    private var radius: CGFloat { CGFloat(style.typography.radius) * scale }
 
     /// Where the text's characters changed since `takeEditedRange()` last asked: what lies before
     /// `start` and the last `tail` characters did not.
@@ -53,193 +58,107 @@ final class InlineLayoutManager: NSLayoutManager {
         return NSRange(location: start, length: max(start, length - edited.tail) - start)
     }
 
+    // MARK: - Behind the text
+
+    /// One line on screen, in the view's coordinates: its whole rect, its line box (the used rect's
+    /// height), the column the text has, and the characters it holds.
+    private struct Line {
+        let rect: NSRect
+        /// Where the line's text ends.
+        let textEnd: CGFloat
+        let box: NSRect
+        let column: ClosedRange<CGFloat>
+        let characters: NSRange
+        let glyphs: NSRange
+        let paragraph: NSRange
+        /// The line is its paragraph's first on screen, its last.
+        let startsParagraph: Bool
+        let endsParagraph: Bool
+        /// From the view's top to the text's baseline.
+        let baseline: CGFloat
+        let gap: BlockGap?
+    }
+
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
-        // First, so the selection and the text's own backgrounds stay on top of it.
-        drawRevealBand(at: origin)
-        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
-        guard let storage = textStorage else { return }
+        guard let storage = textStorage else {
+            super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+            return
+        }
         let text = storage.string as NSString
+        // Under the selection and the text's own backgrounds, which stay on top.
+        drawRevealBand(at: origin)
+        var lines: [Line] = []
         // Per fragment, keyed by the paragraph of its first character: hidden (zero-width) markers
         // at a paragraph start are laid out at the end of the previous line's fragment, so the
         // glyph range of a paragraph is not a reliable way to find its fragments.
-        enumerateLineFragments(forGlyphRange: glyphsToShow) { rect, _, container, fragmentGlyphs, _ in
-            let fragment = self.characterRange(forGlyphRange: fragmentGlyphs, actualGlyphRange: nil)
-            guard fragment.location < text.length else { return }
-            let box = rect.offsetBy(dx: origin.x, dy: origin.y)
-            if let decoration = storage.attribute(.blockDecoration, at: fragment.location, effectiveRange: nil) as? String {
-                self.draw(decoration, in: box, fragment: fragment, fragmentGlyphs: fragmentGlyphs, storage: storage, text: text)
-            }
-            self.drawCalloutTitle(in: fragment, fragmentGlyphs: fragmentGlyphs, lineRect: box, container: container, storage: storage, text: text)
-            self.drawTaskBoxes(in: fragment, lineRect: box, container: container, origin: origin, storage: storage)
-            self.drawImage(in: fragment, lineRect: box, container: container, storage: storage, text: text)
+        enumerateLineFragments(forGlyphRange: glyphsToShow) { rect, used, container, fragmentGlyphs, _ in
+            let characters = self.characterRange(forGlyphRange: fragmentGlyphs, actualGlyphRange: nil)
+            guard characters.location < text.length else { return }
+            let paragraph = self.flow(at: characters.location, storage: storage, text: text)
+            let box = NSRect(x: rect.minX + origin.x, y: used.minY + origin.y, width: rect.width, height: used.height)
+            let endsParagraph = NSMaxRange(characters) >= NSMaxRange(paragraph)
+            let gap = endsParagraph && paragraph.length > 0 ? storage.attribute(.blockGap, at: NSMaxRange(paragraph) - 1, effectiveRange: nil) as? BlockGap : nil
+            let padding = container.lineFragmentPadding
+            let left = rect.minX + origin.x + padding
+            lines.append(Line(rect: rect.offsetBy(dx: origin.x, dy: origin.y), textEnd: used.maxX + origin.x - padding, box: box, column: left...max(left, rect.maxX + origin.x - padding),
+                              characters: characters, glyphs: fragmentGlyphs, paragraph: paragraph,
+                              startsParagraph: self.startsParagraph(fragmentGlyphs, paragraph: paragraph), endsParagraph: endsParagraph,
+                              baseline: self.baseline(of: fragmentGlyphs, characters: characters, box: box, storage: storage, text: text), gap: gap))
         }
-    }
-
-    /// A formula's picture sits on its anchor glyph, a whitespace box of the picture's size laid out by
-    /// `ThemedTextView`, with the picture's baseline on the text's.
-    override func drawGlyphs(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
-        super.drawGlyphs(forGlyphRange: glyphsToShow, at: origin)
-        guard let storage = textStorage else { return }
-        let characters = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
-        storage.enumerateAttribute(.mathPicture, in: characters, options: []) { value, range, _ in
-            guard let picture = value as? MathPicture else { return }
-            let glyph = glyphIndexForCharacter(at: range.location)
-            guard propertyForGlyph(at: glyph) == .controlCharacter else { return }
-            let fragment = lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-            let position = location(forGlyphAt: glyph)
-            let target = NSRect(x: origin.x + fragment.minX + position.x, y: origin.y + fragment.minY + position.y - picture.baseline,
-                                width: picture.size.width, height: picture.size.height)
-            picture.image.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-        }
-    }
-
-    /// A rounded band across the text column behind the revealed lines, from `revealPadding` above the
-    /// first line's text to as far below the last line's. The text is found from the used rects, which
-    /// hold the line (`ThemedTextView` puts the band's room outside them): the font's line box sits
-    /// below half the extra line height, the paragraph style's line spacing being the other half.
-    /// A newline glyph's location is no baseline (an empty line's reads 4.75 pt low; probed 2026-09-26).
-    private func drawRevealBand(at origin: NSPoint) {
-        guard revealed.length > 0, revealBackground.alphaComponent > 0, let storage = textStorage, NSMaxRange(revealed) <= storage.length,
-              let font = storage.attribute(.font, at: revealed.location, effectiveRange: nil) as? NSFont else { return }
-        let glyphs = glyphRange(forCharacterRange: revealed, actualCharacterRange: nil)
-        guard glyphs.length > 0 else { return }
-        let half = (storage.attribute(.paragraphStyle, at: revealed.location, effectiveRange: nil) as? NSParagraphStyle)?.lineSpacing ?? 0
-        let fragment = lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
-        let first = lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
-        let last = lineFragmentUsedRect(forGlyphAt: NSMaxRange(glyphs) - 1, effectiveRange: nil)
-        let top = first.minY + half - revealPadding
-        let bottom = last.minY + half + defaultLineHeight(for: font) + revealPadding
-        let band = NSRect(x: origin.x + fragment.minX, y: origin.y + top, width: fragment.width, height: bottom - top)
-        revealBackground.setFill()
-        NSBezierPath(roundedRect: band, xRadius: Self.cornerRadius, yRadius: Self.cornerRadius).fill()
-    }
-
-    /// The paragraph's image sits in the spacing below its last line fragment, left-aligned with the text.
-    /// One whose bitmap is still on its way leaves its room empty.
-    private func drawImage(in fragment: NSRange, lineRect: NSRect, container: NSTextContainer, storage: NSTextStorage, text: NSString) {
-        guard let inline = storage.attribute(.inlineImage, at: fragment.location, effectiveRange: nil) as? InlineImage else { return }
-        let paragraph = text.paragraphRange(for: NSRange(location: fragment.location, length: 0))
-        guard NSMaxRange(fragment) >= NSMaxRange(paragraph) else { return }
-        willDrawPicture?(inline.image)
-        guard !inline.image.representations.isEmpty else { return }
-        let indent = (storage.attribute(.paragraphStyle, at: fragment.location, effectiveRange: nil) as? NSParagraphStyle)?.headIndent ?? 0
-        let target = NSRect(x: lineRect.minX + container.lineFragmentPadding + indent,
-                            y: lineRect.maxY - InlineStyle.imageGap / 2 - inline.size.height,
-                            width: inline.size.width, height: inline.size.height)
-        inline.image.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-    }
-
-    private func draw(_ decoration: String, in box: NSRect, fragment: NSRange, fragmentGlyphs: NSRange, storage: NSTextStorage, text: NSString) {
-        let paragraph = text.paragraphRange(for: NSRange(location: fragment.location, length: 0))
-        switch decoration {
-        case "code":
-            let before = paragraph.location > 0 ? storage.attribute(.blockDecoration, at: paragraph.location - 1, effectiveRange: nil) as? String : nil
-            let after = NSMaxRange(paragraph) < text.length ? storage.attribute(.blockDecoration, at: NSMaxRange(paragraph), effectiveRange: nil) as? String : nil
-            let isFirst = before != "code" && startsParagraph(fragmentGlyphs, paragraph: paragraph)
-            let isLast = after != "code" && NSMaxRange(fragment) >= NSMaxRange(paragraph)
-            fill(box, with: codeBackground, roundTop: isFirst, roundBottom: isLast)
-        case "rule":
-            guard !NSLocationInRange(paragraph.location, revealed) else { return }
-            lineColor.setFill()
-            NSRect(x: box.minX, y: floor(box.midY), width: box.width, height: 1).fill()
-        case "heading":
-            // Under the paragraph's last fragment, whose rect includes the paragraph spacing above the line.
-            guard NSMaxRange(fragment) >= NSMaxRange(paragraph) else { return }
-            separatorColor.setFill()
-            NSRect(x: box.minX, y: box.maxY - 1, width: box.width, height: 1).fill()
-        default:
-            if decoration.hasPrefix("quote:"), let depth = Int(decoration.dropFirst(6)) {
-                lineColor.setFill()
-                for level in 0..<depth {
-                    NSRect(x: box.minX + InlineStyle.quoteIndent * CGFloat(level) + 2, y: box.minY, width: Self.borderWidth, height: box.height).fill()
-                }
-                return
+        for line in lines {
+            guard !NSLocationInRange(line.paragraph.location, revealed) else {
+                drawPictureBelow(line, storage: storage)
+                continue
             }
-            // A stack, one entry per quote level: a callout's box from that level's indent to the right
-            // edge, rounded where the neighboring paragraphs are not in the same callout, or a quote's bar.
-            let before = paragraph.location > 0 ? storage.attribute(.blockDecoration, at: paragraph.location - 1, effectiveRange: nil) as? String : nil
-            let after = NSMaxRange(paragraph) < text.length ? storage.attribute(.blockDecoration, at: NSMaxRange(paragraph), effectiveRange: nil) as? String : nil
-            for (level, entry) in decoration.split(separator: "|").map(String.init).enumerated() {
-                let left = box.minX + InlineStyle.quoteIndent * CGFloat(level)
-                if entry.hasPrefix("callout:") {
-                    guard let color = calloutColors[Callouts.role(for: String(entry.dropFirst(8)))] else { continue }
-                    let isFirst = Self.entry(at: level, in: before) != entry && startsParagraph(fragmentGlyphs, paragraph: paragraph)
-                    let isLast = Self.entry(at: level, in: after) != entry && NSMaxRange(fragment) >= NSMaxRange(paragraph)
-                    fill(NSRect(x: left, y: box.minY, width: box.maxX - left, height: box.height), with: color.withAlphaComponent(0.1), roundTop: isFirst, roundBottom: isLast)
-                } else {
-                    lineColor.setFill()
-                    NSRect(x: left + 2, y: box.minY, width: Self.borderWidth, height: box.height).fill()
-                }
+            if let decoration = storage.attribute(.blockDecoration, at: line.characters.location, effectiveRange: nil) as? BlockDecoration {
+                draw(decoration, behind: line, storage: storage)
             }
         }
+        // What is text here (a list's numbers, a callout's default title) is drawn like the text.
+        let context = NSGraphicsContext.current?.cgContext
+        context?.saveGState()
+        if !smoothsFonts { context?.setShouldSmoothFonts(false) }
+        for line in lines where !NSLocationInRange(line.paragraph.location, revealed) {
+            drawCodeBoxes(in: line, storage: storage)
+            drawMarker(of: line, storage: storage)
+            drawCalloutTitle(of: line, storage: storage)
+            drawTrailingText(of: line, storage: storage)
+        }
+        for line in lines {
+            drawLineNumber(of: line, storage: storage)
+        }
+        context?.restoreGState()
+        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
     }
 
-    /// The entry at a quote level of a decoration: `quote` inside a `quote:N`, the level's entry of a stack, nil otherwise.
-    private static func entry(at level: Int, in decoration: String?) -> String? {
-        guard let decoration else { return nil }
-        if decoration.hasPrefix("quote:") {
-            return level < (Int(decoration.dropFirst(6)) ?? 0) ? "quote" : nil
+    /// The paragraph a character is laid out in: its line of the text and the lines the page joins to
+    /// it, whose breaks are blanks (`.spacer`) that break no line.
+    private func flow(at index: Int, storage: NSTextStorage, text: NSString) -> NSRange {
+        func isJoined(_ lineBreak: Int) -> Bool {
+            lineBreak >= 0 && lineBreak < text.length && [0x0A, 0x0D, 0x2028, 0x2029, 0x0085].contains(text.character(at: lineBreak))
+                && storage.attribute(.spacer, at: lineBreak, effectiveRange: nil) != nil
         }
-        let levels = decoration.split(separator: "|")
-        return level < levels.count ? String(levels[level]) : nil
+        var paragraph = text.paragraphRange(for: NSRange(location: index, length: 0))
+        while paragraph.location > 0, isJoined(paragraph.location - 1) {
+            paragraph = NSUnionRange(text.paragraphRange(for: NSRange(location: paragraph.location - 1, length: 0)), paragraph)
+        }
+        while NSMaxRange(paragraph) < text.length, isJoined(NSMaxRange(paragraph) - 1) {
+            paragraph = NSUnionRange(paragraph, text.paragraphRange(for: NSRange(location: NSMaxRange(paragraph), length: 0)))
+        }
+        return paragraph
     }
 
-    /// A callout's icon at the content indent of its level, centered on the title's capitals, and,
-    /// when the line names no title, the default title after it; only while the markers are hidden.
-    private func drawCalloutTitle(in fragment: NSRange, fragmentGlyphs: NSRange, lineRect: NSRect, container: NSTextContainer, storage: NSTextStorage, text: NSString) {
-        guard let title = storage.attribute(.calloutTitle, at: fragment.location, effectiveRange: nil) as? CalloutTitle,
-              !NSLocationInRange(fragment.location, revealed),
-              let color = calloutColors[Callouts.role(for: title.type)] else { return }
-        let paragraph = text.paragraphRange(for: NSRange(location: fragment.location, length: 0))
-        guard startsParagraph(fragmentGlyphs, paragraph: paragraph) else { return }
-        let baseline = location(forGlyphAt: fragmentGlyphs.location).y
-        let x = lineRect.minX + container.lineFragmentPadding + InlineStyle.quoteIndent * CGFloat(title.depth)
-        let size = calloutIconSize
-        let iconRect = NSRect(x: x, y: lineRect.minY + baseline - calloutTitleFont.capHeight / 2 - size / 2, width: size, height: size)
-        if let icon = CalloutIcons.image(for: title.type, color: color, size: size) {
-            icon.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    /// The baseline of a line on screen: its first glyph's, or for a line that holds only its line
+    /// break, whose glyph reports the bottom of the line instead (probed 2026-09-26), the one its
+    /// `PageLine` gives.
+    private func baseline(of glyphs: NSRange, characters: NSRange, box: NSRect, storage: NSTextStorage, text: NSString) -> CGFloat {
+        let first = text.character(at: characters.location)
+        if [0x0A, 0x0D, 0x2028, 0x2029, 0x0085].contains(first), let line = storage.attribute(.pageLine, at: characters.location, effectiveRange: nil) as? PageLine {
+            return box.minY + line.baseline
         }
-        if let defaultTitle = title.defaultTitle {
-            let string = NSAttributedString(string: defaultTitle, attributes: [.font: calloutTitleFont, .foregroundColor: color])
-            string.draw(at: NSPoint(x: x + size + InlineStyle.calloutIconGap, y: lineRect.minY + baseline - calloutTitleFont.ascender))
-        }
-    }
-
-    /// A rounded square centered in the room of the box's middle character (kerned out to
-    /// `InlineStyle.taskBoxWidth`), drawn only while the brackets are hidden (a revealed line shows
-    /// the raw `[ ]`). The room ends where the glyph after the hidden `]` starts.
-    private func drawTaskBoxes(in fragment: NSRange, lineRect: NSRect, container: NSTextContainer, origin: NSPoint, storage: NSTextStorage) {
-        storage.enumerateAttribute(.taskBox, in: fragment, options: []) { value, range, _ in
-            guard let state = value as? String, range.length == 3,
-                  propertyForGlyph(at: glyphIndexForCharacter(at: range.location)) == .null else { return }
-            let middle = glyphIndexForCharacter(at: range.location + 1)
-            var fragmentGlyphs = NSRange()
-            let fragmentRect = lineFragmentRect(forGlyphAt: middle, effectiveRange: &fragmentGlyphs)
-            let start = location(forGlyphAt: middle).x
-            let after = middle + 2
-            let end = after < NSMaxRange(fragmentGlyphs) ? location(forGlyphAt: after).x : start + InlineStyle.taskBoxWidth
-            let cell = NSRect(x: origin.x + fragmentRect.minX + start, y: lineRect.minY, width: max(end - start, 1), height: lineRect.height)
-            let side = min(14, lineRect.height - 5)
-            let square = NSRect(x: cell.midX - side / 2, y: cell.midY - side / 2, width: side, height: side)
-            let outline = NSBezierPath(roundedRect: square.insetBy(dx: 0.5, dy: 0.5), xRadius: 2, yRadius: 2)
-            if state == "checked" {
-                accent.setFill()
-                outline.fill()
-                let check = NSBezierPath()
-                check.move(to: NSPoint(x: square.minX + side * 0.22, y: square.minY + side * 0.5))
-                check.line(to: NSPoint(x: square.minX + side * 0.42, y: square.minY + side * 0.72))
-                check.line(to: NSPoint(x: square.minX + side * 0.78, y: square.minY + side * 0.3))
-                check.lineWidth = 1.5
-                check.lineCapStyle = .round
-                check.lineJoinStyle = .round
-                NSColor.white.setStroke()
-                check.stroke()
-            } else {
-                lineColor.setStroke()
-                outline.lineWidth = 1
-                outline.stroke()
-            }
-        }
+        let rect = lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+        let used = lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+        return box.minY - (used.minY - rect.minY) + location(forGlyphAt: glyphs.location).y
     }
 
     /// Whether the fragment is its paragraph's first: the previous fragment starts before the paragraph.
@@ -250,23 +169,351 @@ final class InlineLayoutManager: NSLayoutManager {
         return characterRange(forGlyphRange: previousGlyphs, actualGlyphRange: nil).location < paragraph.location
     }
 
+    private func decoration(before paragraph: NSRange, in storage: NSTextStorage) -> BlockDecoration? {
+        guard paragraph.location > 0, !NSLocationInRange(paragraph.location - 1, revealed) else { return nil }
+        return storage.attribute(.blockDecoration, at: paragraph.location - 1, effectiveRange: nil) as? BlockDecoration
+    }
+
+    private func decoration(after paragraph: NSRange, in storage: NSTextStorage) -> BlockDecoration? {
+        guard NSMaxRange(paragraph) < storage.length, !NSLocationInRange(NSMaxRange(paragraph), revealed) else { return nil }
+        return storage.attribute(.blockDecoration, at: NSMaxRange(paragraph), effectiveRange: nil) as? BlockDecoration
+    }
+
+    /// The quotes' bars and the callouts' boxes around a line, then the line's own box. A level is
+    /// painted from the line's top through its block's own room and, where the next block is in it
+    /// too, through the margin under it.
+    private func draw(_ decoration: BlockDecoration, behind line: Line, storage: NSTextStorage) {
+        let before = self.decoration(before: line.paragraph, in: storage)
+        let after = self.decoration(after: line.paragraph, in: storage)
+        // The block's own room under the line: a code block's padding, the room above a divider.
+        let inside = line.gap?.reach(of: decoration.levels.count) ?? 0
+        let column = line.column
+        for (index, level) in decoration.levels.enumerated() {
+            let continues = index < (line.gap?.shared ?? 0)
+            let bottom = line.box.maxY + (line.gap?.reach(of: index) ?? 0) + (continues ? line.gap?.outside ?? 0 : 0)
+            let top = line.rect.minY
+            switch level {
+            case .quote(let x):
+                style.page.quoteBorder.setFill()
+                NSRect(x: column.lowerBound + x, y: top, width: CGFloat(style.typography.quoteBorderWidth) * scale, height: bottom - top).fill()
+            case .callout(let type, let x, let right):
+                guard let color = calloutColors[Callouts.role(for: type)] else { continue }
+                let isFirst = line.startsParagraph && !(before.map { $0.levels.indices.contains(index) && $0.levels[index] == level } ?? false)
+                let isLast = line.endsParagraph && !(after.map { $0.levels.indices.contains(index) && $0.levels[index] == level } ?? false)
+                let box = NSRect(x: column.lowerBound + x, y: top, width: column.upperBound - right - column.lowerBound - x, height: bottom - top)
+                fill(box, with: color.withAlphaComponent(0.1), roundTop: isFirst, roundBottom: isLast)
+            }
+        }
+        switch decoration.box {
+        case .none:
+            break
+        case .code(let x, let right):
+            let isFirst = line.startsParagraph && before?.box != decoration.box
+            let isLast = line.endsParagraph && after?.box != decoration.box
+            let box = NSRect(x: column.lowerBound + x, y: line.rect.minY, width: column.upperBound - right - column.lowerBound - x,
+                             height: line.box.maxY + inside - line.rect.minY)
+            fill(box, with: style.page.codeBackground, roundTop: isFirst, roundBottom: isLast,
+                 border: style.typography.bordersCodeBlocks ? style.page.borderMuted : nil)
+        case .rule(let x, let right):
+            style.page.border.setFill()
+            NSRect(x: column.lowerBound + x, y: snapped(line.box.minY), width: column.upperBound - right - column.lowerBound - x, height: line.box.height).fill()
+        case .divider(let x, let right):
+            // Under the heading's last line, at the bottom of the room it keeps for it.
+            guard line.endsParagraph, inside > 0 else { return }
+            style.page.borderMuted.setFill()
+            NSRect(x: column.lowerBound + x, y: snapped(line.box.maxY + inside - scale), width: column.upperBound - right - column.lowerBound - x, height: scale).fill()
+        case .overline(let x, let right):
+            // Over the paragraph's first line, at the top of the room it keeps above it.
+            guard line.startsParagraph else { return }
+            style.page.border.setFill()
+            NSRect(x: column.lowerBound + x, y: snapped(line.rect.minY), width: column.upperBound - right - column.lowerBound - x, height: scale).fill()
+        }
+    }
+
+    /// `y` on the nearest row of the pixels being drawn into: a hairline between two rows is two
+    /// rows of half its color. WebKit snaps its borders the same way.
+    private func snapped(_ y: CGFloat) -> CGFloat {
+        guard let context = NSGraphicsContext.current?.cgContext else { return y }
+        let pixels = max(1, abs(context.ctm.d))
+        return (y * pixels).rounded() / pixels
+    }
+
     /// One rounded rectangle per block, painted piecewise: each fragment clips a rectangle that is
     /// extended past the edges that must stay square. The text view's coordinates are flipped, so
-    /// "top" is `minY`.
-    private func fill(_ box: NSRect, with color: NSColor, roundTop: Bool, roundBottom: Bool) {
-        let radius = Self.cornerRadius
+    /// "top" is `minY`. A border is stroked inside the box's edge, on the edges that are the block's.
+    private func fill(_ box: NSRect, with color: NSColor, roundTop: Bool, roundBottom: Bool, border: NSColor? = nil) {
+        guard box.width > 0, box.height > 0 else { return }
+        let radius = self.radius
         var extended = box
         if !roundTop {
-            extended.origin.y -= radius
-            extended.size.height += radius
+            extended.origin.y -= radius + 2
+            extended.size.height += radius + 2
         }
         if !roundBottom {
-            extended.size.height += radius
+            extended.size.height += radius + 2
         }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: box).addClip()
         color.setFill()
         NSBezierPath(roundedRect: extended, xRadius: radius, yRadius: radius).fill()
+        if let border {
+            let width = scale
+            let inner = max(0, radius - width / 2)
+            let path = NSBezierPath(roundedRect: extended.insetBy(dx: width / 2, dy: width / 2), xRadius: inner, yRadius: inner)
+            path.lineWidth = width
+            border.setStroke()
+            path.stroke()
+        }
         NSGraphicsContext.restoreGraphicsState()
+    }
+
+    /// The page's box behind inline code: from the padding before its first character to the padding
+    /// after its last, `.2em` above and below the font's own height, rounded; where the code wraps,
+    /// each line's piece is cut square at the break.
+    private func drawCodeBoxes(in line: Line, storage: NSTextStorage) {
+        guard let container = textContainers.first else { return }
+        storage.enumerateAttribute(.codeBox, in: line.characters, options: []) { value, range, _ in
+            guard value != nil, range.length > 0 else { return }
+            var whole = NSRange()
+            _ = storage.attribute(.codeBox, at: range.location, longestEffectiveRange: &whole, in: NSRange(location: 0, length: storage.length))
+            let glyphs = glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            guard glyphs.length > 0, let font = storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont else { return }
+            let bounds = boundingRect(forGlyphRange: glyphs, in: container)
+            guard bounds.width > 0 else { return }
+            let vertical = CGFloat(PageTypography.codePaddingVertical) * font.pointSize
+            let ascent = CTFontGetAscent(font)
+            let box = NSRect(x: line.rect.minX + bounds.minX, y: line.baseline - ascent - vertical, width: bounds.width,
+                             height: ascent + CTFontGetDescent(font) + 2 * vertical)
+            let radius = self.radius
+            var extended = box
+            if whole.location < range.location {
+                extended.origin.x -= radius + 2
+                extended.size.width += radius + 2
+            }
+            if NSMaxRange(whole) > NSMaxRange(range) {
+                extended.size.width += radius + 2
+            }
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: box).addClip()
+            style.page.codeBackground.setFill()
+            NSBezierPath(roundedRect: extended, xRadius: radius, yRadius: radius).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+
+    /// The marker of the item that starts with this line, where WebKit draws it: a disc, circle or
+    /// square a third of the font's ascent wide, 7 px and its own width left of the text; a number
+    /// that ends where the text starts; a checkbox at the item's own left edge.
+    private func drawMarker(of line: Line, storage: NSTextStorage) {
+        guard line.startsParagraph, let marker = storage.attribute(.listMarker, at: line.characters.location, effectiveRange: nil) as? ListMarker else { return }
+        let font = marker.scale == 1 ? style.body : style.body.withSize(style.body.pointSize * marker.scale)
+        let color = marker.color ?? style.page.foreground
+        let x = line.column.lowerBound + marker.x
+        let fontAscent = CTFontGetAscent(font)
+        switch marker.kind {
+        case .disc, .circle, .square:
+            // WebKit's `RenderListMarker`, in whole CSS pixels of the font's ascent.
+            let ascent = Int(fontAscent / scale)
+            let offset = ascent * 2 / 3
+            let side = CGFloat((offset + 1) / 2) * scale
+            let box = NSRect(x: x - CGFloat(offset + 8) * scale, y: line.baseline - fontAscent + CGFloat(3 * (ascent - offset) / 2) * scale, width: side, height: side)
+            color.set()
+            switch marker.kind {
+            case .disc:
+                NSBezierPath(ovalIn: box).fill()
+            case .circle:
+                let ring = NSBezierPath(ovalIn: box.insetBy(dx: scale / 2, dy: scale / 2))
+                ring.lineWidth = scale
+                ring.stroke()
+            default:
+                box.fill()
+            }
+        case .number(let text):
+            // The number ends a space before the text: the marker is "1. " with its space, which a
+            // string's size leaves out.
+            let string = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+            let width = CGFloat(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(string), nil, nil, nil))
+            draw(string, font: font, at: x - width, baseline: line.baseline)
+        case .task(let checked):
+            drawTaskBox(checked: checked, in: Self.taskBox(of: marker, columnLeft: line.column.lowerBound, baseline: line.baseline, style: style))
+        }
+    }
+
+    /// Draws `string`, set in `font`, from `x` with its baseline at `baseline`.
+    private func draw(_ string: NSAttributedString, font: NSFont, at x: CGFloat, baseline: CGFloat) {
+        let ascent = CTFontGetAscent(font)
+        let leading = (string.size().height - ascent - CTFontGetDescent(font)) / 2
+        string.draw(at: NSPoint(x: x, y: baseline - ascent - leading))
+    }
+
+    /// What the page puts after a paragraph's last word (a footnote's ↩): a space after the last line's
+    /// text, on its baseline.
+    private func drawTrailingText(of line: Line, storage: NSTextStorage) {
+        guard line.endsParagraph, let trailing = storage.attribute(.trailingText, at: line.characters.location, effectiveRange: nil) as? TrailingText else { return }
+        let string = NSAttributedString(string: trailing.text, attributes: [.font: trailing.font, .foregroundColor: trailing.color])
+        let space = InlineStyle.width(of: " ", in: NSFont.systemFont(ofSize: trailing.font.pointSize))
+        var x = line.textEnd + space
+        draw(string, font: trailing.font, at: x, baseline: line.baseline)
+        guard trailing.repeats > 1 else { return }
+        // ↩ ↩² ↩³: the number of every further reference, raised like a footnote's in the text.
+        let small = trailing.font.withSize(trailing.font.pointSize * CGFloat(PageTypography.footnoteReferenceScale))
+        let shift = style.scriptShift(within: trailing.font)
+        for index in 2...trailing.repeats {
+            x += string.size().width + space
+            draw(string, font: trailing.font, at: x, baseline: line.baseline)
+            let number = NSAttributedString(string: String(index), attributes: [.font: small, .foregroundColor: trailing.color])
+            draw(number, font: small, at: x + string.size().width, baseline: line.baseline - shift)
+            x += number.size().width
+        }
+    }
+
+    /// The number the page shows for a block in its gutter (`html.line-numbers`): the mono font at 85%
+    /// of the body's size, muted, ending 3.5 em of its own from where the page's 4.5 em of padding
+    /// start. A block's stands at the block's top in a line of the body's height; a code line's and a
+    /// revealed line's stand on their text's baseline. A line without height has none.
+    private func drawLineNumber(of line: Line, storage: NSTextStorage) {
+        guard line.startsParagraph, line.box.height > 0.5,
+              let number = storage.attribute(.lineNumber, at: line.characters.location, effectiveRange: nil) as? LineNumber else { return }
+        let font = NSFont.monospacedSystemFont(ofSize: style.body.pointSize * CGFloat(PageTypography.codeScale), weight: number.weight)
+        let string = NSAttributedString(string: String(number.number), attributes: [.font: font, .foregroundColor: style.page.muted])
+        let gap = (CGFloat(PageTypography.lineNumberGutter) - CGFloat(PageTypography.lineNumberWidth * PageTypography.codeScale)) * style.body.pointSize
+        let lineBox = style.pageLine(for: font, lineHeight: style.typography.lineHeight / PageTypography.codeScale)
+        let baseline: CGFloat = switch number.place {
+        case .baseline: line.baseline
+        case .top: line.rect.minY + lineBox.baseline
+        case .line: line.box.minY + lineBox.baseline
+        }
+        draw(string, font: font, at: line.column.lowerBound - gap - string.size().width, baseline: baseline)
+    }
+
+    /// Where a task's checkbox stands, as WebKit places the sheet's `input`: at the item's left edge,
+    /// 1.5 em left of where its text would start, 12 px a side, its middle with the 2.75 px margin
+    /// under it (a quarter of the control's own 11 px em) half an x-height above the baseline
+    /// (`vertical-align: middle`).
+    static func taskBox(of marker: ListMarker, columnLeft: CGFloat, baseline: CGFloat, style: EditorStyle) -> NSRect {
+        let side = InlineStyle.taskBoxSize * style.scale
+        let below = InlineStyle.taskBoxMargin * style.scale
+        return NSRect(x: columnLeft + marker.x - 1.5 * style.body.pointSize, y: baseline - style.body.xHeight / 2 - (side + below) / 2, width: side, height: side)
+    }
+
+    /// The page's checkbox is the system's, disabled (GitHub's task lists are not for clicking): a
+    /// rounded square, empty with a gray edge or gray with a darker check.
+    private func drawTaskBox(checked: Bool, in box: NSRect) {
+        let path = NSBezierPath(roundedRect: box.insetBy(dx: scale / 2, dy: scale / 2), xRadius: 3.5 * scale, yRadius: 3.5 * scale)
+        if checked {
+            style.page.foreground.withAlphaComponent(style.isDark ? 0.16 : 0.07).setFill()
+            path.fill()
+            let check = NSBezierPath()
+            check.move(to: NSPoint(x: box.minX + box.width * 0.26, y: box.minY + box.height * 0.54))
+            check.line(to: NSPoint(x: box.minX + box.width * 0.43, y: box.minY + box.height * 0.72))
+            check.line(to: NSPoint(x: box.minX + box.width * 0.76, y: box.minY + box.height * 0.3))
+            check.lineWidth = 1.5 * scale
+            check.lineCapStyle = .round
+            check.lineJoinStyle = .round
+            style.page.foreground.withAlphaComponent(0.45).setStroke()
+            check.stroke()
+        } else {
+            style.page.foreground.withAlphaComponent(0.25).setStroke()
+            path.lineWidth = scale
+            path.stroke()
+        }
+    }
+
+    /// A callout's icon where its content starts, in the middle of the title's line, and, when the
+    /// line names no title, the default title after it.
+    private func drawCalloutTitle(of line: Line, storage: NSTextStorage) {
+        guard line.startsParagraph, let title = storage.attribute(.calloutTitle, at: line.characters.location, effectiveRange: nil) as? CalloutTitle,
+              let color = calloutColors[Callouts.role(for: title.type)] else { return }
+        let size = InlineStyle.calloutIconSize * scale
+        let x = line.column.lowerBound + title.x
+        let iconRect = NSRect(x: x, y: line.box.midY - size / 2, width: size, height: size)
+        if let icon = CalloutIcons.image(for: title.type, color: color, size: size) {
+            icon.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+        let gap = CGFloat(PageTypography.calloutTitleGap) * scale
+        var titleEnd = max(line.textEnd, x + size + gap)
+        if let defaultTitle = title.defaultTitle {
+            let font = style.calloutTitleFont
+            let string = NSAttributedString(string: defaultTitle, attributes: [.font: font, .foregroundColor: color])
+            draw(string, font: font, at: x + size + gap, baseline: line.baseline)
+            titleEnd = x + size + gap + string.size().width
+        }
+        // A callout that folds has the page's chevron after its title, turned down when it is open.
+        if let isOpen = title.isOpen, let chevron = CalloutIcons.fold(color: color, size: size) {
+            let box = NSRect(x: titleEnd + gap, y: line.box.midY - size / 2, width: size, height: size)
+            NSGraphicsContext.saveGraphicsState()
+            if isOpen {
+                let turn = NSAffineTransform()
+                turn.translateX(by: box.midX, yBy: box.midY)
+                turn.rotate(byDegrees: 90)
+                turn.translateX(by: -box.midX, yBy: -box.midY)
+                turn.concat()
+            }
+            chevron.draw(in: box, from: .zero, operation: .sourceOver, fraction: 0.7, respectFlipped: true, hints: nil)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+
+    /// A revealed paragraph's picture sits under its last line, left-aligned with the text. One whose
+    /// bitmap is still on its way leaves its room empty.
+    private func drawPictureBelow(_ line: Line, storage: NSTextStorage) {
+        guard line.endsParagraph, line.paragraph.length > 0,
+              let inline = storage.attribute(.inlineImage, at: NSMaxRange(line.paragraph) - 1, effectiveRange: nil) as? InlineImage else { return }
+        willDrawPicture?(inline.image)
+        guard !inline.image.representations.isEmpty else { return }
+        let target = NSRect(x: line.column.lowerBound, y: line.box.maxY + InlineStyle.imageGap / 2, width: inline.size.width, height: inline.size.height)
+        inline.image.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+
+    /// A rounded band across the text column behind the revealed lines, `revealPadding` above the
+    /// first line's text and as far below the last line's. The text stands in the middle of its line
+    /// box (`EditorStyle.revealedLine`), so the band comes from the line boxes, the used rects.
+    private func drawRevealBand(at origin: NSPoint) {
+        guard revealed.length > 0, revealBackground.alphaComponent > 0, let storage = textStorage, NSMaxRange(revealed) <= storage.length,
+              let container = textContainers.first else { return }
+        let glyphs = glyphRange(forCharacterRange: revealed, actualCharacterRange: nil)
+        guard glyphs.length > 0 else { return }
+        let font = style.regular
+        let text = CTFontGetAscent(font) + CTFontGetDescent(font)
+        let fragment = lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+        let first = lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+        let last = lineFragmentUsedRect(forGlyphAt: NSMaxRange(glyphs) - 1, effectiveRange: nil)
+        let top = first.minY + (first.height - text) / 2 - revealPadding
+        let bottom = last.maxY - (last.height - text) / 2 + revealPadding
+        let padding = container.lineFragmentPadding
+        let band = NSRect(x: origin.x + fragment.minX + padding - 6 * scale, y: origin.y + top, width: fragment.width - 2 * padding + 12 * scale, height: bottom - top)
+        revealBackground.setFill()
+        NSBezierPath(roundedRect: band, xRadius: radius, yRadius: radius).fill()
+    }
+
+    // MARK: - With the text
+
+    /// A picture sits on its anchor glyph, a blank of the picture's size laid out by `ThemedTextView`,
+    /// with the picture's baseline on the text's. One whose bitmap is still on its way (a file's,
+    /// `LocalPictures`) leaves its room empty.
+    override func drawGlyphs(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        if smoothsFonts {
+            super.drawGlyphs(forGlyphRange: glyphsToShow, at: origin)
+        } else {
+            let context = NSGraphicsContext.current?.cgContext
+            context?.saveGState()
+            context?.setShouldSmoothFonts(false)
+            super.drawGlyphs(forGlyphRange: glyphsToShow, at: origin)
+            context?.restoreGState()
+        }
+        guard let storage = textStorage else { return }
+        let characters = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        storage.enumerateAttribute(.mathPicture, in: characters, options: []) { value, range, _ in
+            guard let picture = value as? MathPicture else { return }
+            let glyph = glyphIndexForCharacter(at: range.location)
+            guard propertyForGlyph(at: glyph) == .controlCharacter else { return }
+            willDrawPicture?(picture.image)
+            guard !picture.image.representations.isEmpty else { return }
+            let fragment = lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let position = location(forGlyphAt: glyph)
+            let target = NSRect(x: origin.x + fragment.minX + position.x - (picture.box?.left ?? 0), y: origin.y + fragment.minY + position.y - picture.baseline,
+                                width: picture.size.width, height: picture.size.height)
+            picture.image.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
     }
 }

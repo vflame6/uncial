@@ -93,6 +93,20 @@ import UncialCore
         #expect(model.statistics == DocumentStatistics(lines: 2, words: 3, characters: 15))
     }
 
+    /// The outline's headings are there with the window, before the first render (a model SwiftUI builds
+    /// and drops reads none), and follow the text with the page.
+    @Test func keepsHeadingsCurrent() async throws {
+        let file = try temporaryFile("# Hi\n\ntext")
+        let model = DocumentViewModel(fileURL: file, initialText: "# Hi\n\ntext", renderDelay: .milliseconds(20), saveDelay: .seconds(5), starts: false)
+        #expect(model.headings.isEmpty)
+        model.start()
+        #expect(model.headings == [MarkdownOutline.Heading(level: 1, text: "Hi", line: 1)])
+        model.updateText("intro\n\n## Yo\n\n### Deeper")
+        let edited = [MarkdownOutline.Heading(level: 2, text: "Yo", line: 3), MarkdownOutline.Heading(level: 3, text: "Deeper", line: 5)]
+        try await eventually { model.headings == edited }
+        #expect(model.headings == edited)
+    }
+
     @Test func typingIsWrittenAfterThePause() async throws {
         let file = try temporaryFile("a")
         let model = DocumentViewModel(fileURL: file, initialText: "a", saveDelay: .milliseconds(50))
@@ -460,5 +474,169 @@ import UncialCore
         try await Task.sleep(for: .milliseconds(300))
         #expect(try contents(of: file) == "pending")
         #expect(model.hasUnsavedChanges == true)
+    }
+
+    // MARK: Untitled documents
+
+    private func exists(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
+    }
+
+    /// An untitled document on a scratch file of its own, in an untitled folder of this test's.
+    private func untitledModel(starts: Bool = true) throws -> (model: DocumentViewModel, scratch: URL, untitled: UntitledDocuments) {
+        let untitled = UntitledDocuments(folder: directory.url("untitled", isDirectory: true))
+        let scratch = try untitled.makeScratch()
+        let model = DocumentViewModel(fileURL: scratch, initialText: "", renderDelay: .milliseconds(20), saveDelay: .milliseconds(50), starts: starts, untitled: untitled)
+        return (model, scratch, untitled)
+    }
+
+    /// Nothing writes an untitled document on its own, with automatic saving either: its text is in the
+    /// window only, so it needs the prompt as soon as it has any, and every save answers that it needs a
+    /// place first (an empty one's too: ⌘S in a new window asks where).
+    @Test(arguments: [false, true])
+    func anUntitledDocumentIsNeverSavedByItself(autosaves: Bool) async throws {
+        let (model, scratch, untitled) = try untitledModel()
+        model.autosaves = autosaves
+        #expect(model.isUntitled && model.title == "Untitled")
+        #expect(!model.needsSavePrompt)
+        #expect(model.saveNow() == .needsLocation)
+        model.updateText("typed")
+        #expect(model.needsSavePrompt)
+        model.saveIfAutomatic()
+        // Past the automatic save's delay.
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(model.saveNow() == .needsLocation)
+        #expect(model.saveBeforeClosing() == .needsLocation)
+        model.autosaves.toggle()
+        #expect(try contents(of: scratch) == "")
+        #expect(model.needsSavePrompt && model.saveError == nil && model.text == "typed")
+        model.updateText("")
+        #expect(!model.needsSavePrompt)
+        // A file called Untitled.md anywhere else is an ordinary document.
+        let named = DocumentViewModel(fileURL: try directory.file("notes/Untitled.md", "a"), initialText: "a", starts: false, untitled: untitled)
+        #expect(!named.isUntitled && named.title == "Untitled.md")
+        named.updateText("b")
+        #expect(named.saveNow() == .written)
+    }
+
+    /// The first save writes the text where the user chose and the document is that file from then on:
+    /// its title, its saves, the changes on disk it follows. The scratch folder goes.
+    @Test func savingAnUntitledDocumentMovesItToItsPlace() async throws {
+        let (model, scratch, _) = try untitledModel()
+        model.updateText("# Notes")
+        let place = try directory.folder("notes").appendingPathComponent("first.md")
+        #expect(model.save(to: place) == .written)
+        #expect(try contents(of: place) == "# Notes")
+        #expect(model.fileURL == place && !model.isUntitled && model.title == "first.md")
+        #expect(!model.needsSavePrompt && !model.hasUnsavedChanges && model.saveError == nil)
+        #expect(!exists(scratch.deletingLastPathComponent()))
+        model.updateText("# Notes\n\nMore")
+        #expect(model.needsSavePrompt)
+        #expect(model.saveNow() == .written)
+        #expect(try contents(of: place) == "# Notes\n\nMore")
+        try Data("# Changed".utf8).write(to: place)
+        try await eventually { model.text == "# Changed" }
+        #expect(model.text == "# Changed")
+        try await eventually { model.body.contains("Changed") }
+        #expect(model.body.contains("Changed"))
+    }
+
+    /// A file at the chosen place is replaced (the save panel asked), and a second `save(to:)` is an
+    /// ordinary save: the document has its place.
+    @Test func theFirstSaveReplacesAFileAtTheChosenPlace() throws {
+        let (model, _, _) = try untitledModel(starts: false)
+        model.updateText("new")
+        let place = try directory.file("notes/taken.md", "old")
+        #expect(model.save(to: place) == .written)
+        #expect(try contents(of: place) == "new")
+        model.updateText("newer")
+        let elsewhere = directory.url("notes/elsewhere.md")
+        #expect(model.save(to: elsewhere) == .written)
+        #expect(try contents(of: place) == "newer")
+        #expect(!exists(elsewhere) && model.fileURL == place)
+    }
+
+    /// A first save that fails loses nothing: the document is still untitled, with its text, its scratch
+    /// file and the prompt, and says why. The untitled folder itself is no place to save to: it goes
+    /// with the document.
+    @Test func aFailedFirstSaveKeepsTheUntitledDocument() throws {
+        let (model, scratch, untitled) = try untitledModel(starts: false)
+        model.updateText("kept")
+        #expect(model.save(to: directory.url("missing/folder/note.md")) == .failed)
+        #expect(model.isUntitled && model.text == "kept" && model.needsSavePrompt && model.saveError != nil)
+        #expect(exists(scratch))
+        let inside = scratch.deletingLastPathComponent().appendingPathComponent("inside.md")
+        #expect(model.save(to: inside) == .failed)
+        #expect(model.save(to: untitled.folder.appendingPathComponent("other/inside.md")) == .failed)
+        #expect(model.isUntitled && model.saveError != nil && !exists(inside) && exists(scratch))
+        let place = try directory.folder("notes").appendingPathComponent("note.md")
+        #expect(model.save(to: place) == .written)
+        #expect(model.saveError == nil && model.problem == nil)
+        #expect(try contents(of: place) == "kept")
+    }
+
+    /// What was pasted or dropped into an untitled document sits next to its scratch file; the first
+    /// save moves it next to the document, and a link to a file that had to take another name (another
+    /// file has it there) follows.
+    @Test func theFirstSaveTakesAttachmentsAlong() throws {
+        let (model, scratch, _) = try untitledModel(starts: false)
+        let home = scratch.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: home.appendingPathComponent("attachments"), withIntermediateDirectories: true)
+        try Data("mine".utf8).write(to: home.appendingPathComponent("attachments/shot.png"))
+        try Data("kept".utf8).write(to: home.appendingPathComponent("attachments/kept.png"))
+        model.updateText("![shot](attachments/shot.png) and ![kept](attachments/kept.png)")
+        let notes = try directory.folder("notes")
+        try directory.file("notes/attachments/shot.png", "theirs")
+        #expect(model.save(to: notes.appendingPathComponent("note.md")) == .written)
+        #expect(model.text == "![shot](attachments/shot%202.png) and ![kept](attachments/kept.png)")
+        #expect(try contents(of: notes.appendingPathComponent("note.md")) == model.text)
+        #expect(try contents(of: notes.appendingPathComponent("attachments/shot 2.png")) == "mine")
+        #expect(try contents(of: notes.appendingPathComponent("attachments/shot.png")) == "theirs")
+        #expect(try contents(of: notes.appendingPathComponent("attachments/kept.png")) == "kept")
+        #expect(!exists(home) && !model.hasUnsavedChanges && model.saveError == nil)
+    }
+
+    /// A Markdown file dropped into an untitled document is linked where it is, by a path that climbs
+    /// out of the scratch folder. The first save writes the link from the document's own place; a link
+    /// the user typed that leads nowhere stays as typed.
+    @Test func theFirstSaveWritesLinksFromTheDocumentsPlace() throws {
+        let (model, scratch, _) = try untitledModel(starts: false)
+        let other = try directory.file("notes/other one.md", "# Other")
+        let link = AttachmentImporter.markdown(for: other, relativeTo: scratch.deletingLastPathComponent())
+        #expect(link.hasPrefix("[other one.md](../"))
+        model.updateText("See \(link) and [nothing](../nothing.md).")
+        let place = try directory.folder("notes/drafts").appendingPathComponent("new.md")
+        #expect(model.save(to: place) == .written)
+        #expect(model.text == "See [other one.md](../other%20one.md) and [nothing](../nothing.md).")
+        #expect(try contents(of: place) == model.text)
+        #expect(!model.hasUnsavedChanges)
+    }
+
+    /// A window that closes on an untitled document takes the scratch folder with it, and so does
+    /// quitting with one still open (the quit review asked about it); a document that was saved keeps
+    /// its file, and quitting writes what saves on its own.
+    @Test func closingAnUntitledDocumentRemovesItsScratch() throws {
+        let (unsaved, scratch, _) = try untitledModel()
+        unsaved.updateText("given up")
+        unsaved.close()
+        #expect(!exists(scratch.deletingLastPathComponent()))
+        let (open, left, _) = try untitledModel()
+        open.autosaves = true
+        open.updateText("given up at the quit")
+        open.prepareForTermination()
+        #expect(!exists(left.deletingLastPathComponent()))
+        let file = try temporaryFile("a")
+        let ordinary = DocumentViewModel(fileURL: file, initialText: "a", saveDelay: .seconds(5), starts: false)
+        ordinary.autosaves = true
+        ordinary.updateText("b")
+        ordinary.prepareForTermination()
+        #expect(try contents(of: file) == "b")
+        let (saved, other, _) = try untitledModel()
+        saved.updateText("kept")
+        let place = try directory.folder("notes").appendingPathComponent("kept.md")
+        #expect(saved.save(to: place) == .written)
+        saved.close()
+        #expect(try contents(of: place) == "kept")
+        #expect(!exists(other.deletingLastPathComponent()))
     }
 }

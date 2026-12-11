@@ -18,6 +18,8 @@ final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
         let remoteContent = container.flatMap(SharedSettings.readRemoteContent(from:)) ?? true
         // The app's Light or Dark setting, which Quick Look's window knows nothing of; System follows the window.
         let appearance = container.flatMap(SharedSettings.readAppearance(from:)) ?? .system
+        // The stylesheet the user added in Settings, after the theme's.
+        let customCSS = container.flatMap(SharedSettings.readCustomCSS(from:)) ?? ""
         Self.logger.info("Rendering preview for \(fileURL.lastPathComponent, privacy: .public) with theme \(theme.rawValue, privacy: .public), appearance \(appearance.rawValue, privacy: .public)")
         let data = try Data(contentsOf: fileURL)
         let markdown = MarkdownText.decode(data)
@@ -28,7 +30,7 @@ final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
             Self.logger.info("Found \(diagrams.count, privacy: .public) of \(sources.count, privacy: .public) stored diagrams")
         }
         let html = MarkdownRenderer().renderDocument(markdown, title: fileURL.lastPathComponent, baseURL: fileURL, theme: theme, diagrams: diagrams,
-                                                     remoteContent: remoteContent, appearance: appearance)
+                                                     remoteContent: remoteContent, appearance: appearance, customCSS: customCSS)
         return QLPreviewReply(dataOfContentType: .html, contentSize: CGSize(width: 800, height: 900)) { reply in
             reply.stringEncoding = .utf8
             reply.title = fileURL.lastPathComponent

@@ -43,9 +43,11 @@ import UncialCore
         return examples
     }
 
-    /// What the page shows: the rendered HTML without tags, a few entities read back.
+    /// What the page shows of the document: the rendered HTML without tags, a few entities read back.
+    /// The front matter block's label is the page's own text, not the document's.
     static func pageText(_ markdown: String) -> String {
         MarkdownRenderer().renderBody(markdown)
+            .replacingOccurrences(of: "<summary>Front Matter</summary>", with: "")
             .replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
             .replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&#39;", with: "'")

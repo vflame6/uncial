@@ -7,13 +7,15 @@ import Testing
         MarkerIndex(tokens: MarkdownHighlighter.tokens(in: text))
     }
 
-    @Test func hidesMarkersButNotImages() {
+    /// Markers hide; an image keeps its source until its picture is there, and then hides all of it
+    /// but its first character, which the picture rides on (the alt text is not the page's to show).
+    @Test func hidesMarkersAndAnImageUnderItsPicture() {
         let text = "## H **b**\n![a](i.png)"
         let markers = index(text)
         #expect(markers.hidden == [NSRange(location: 0, length: 3), NSRange(location: 5, length: 2), NSRange(location: 8, length: 2)])
         #expect(markers.isHidden(0) && markers.isHidden(2) && !markers.isHidden(3) && markers.isHidden(9) && !markers.isHidden(11))
         let resolved = MarkerIndex(tokens: MarkdownHighlighter.tokens(in: text), resolvedImages: [11])
-        #expect(resolved.hidden.count == 5 && resolved.isHidden(11) && resolved.isHidden(16) && !resolved.isHidden(13))
+        #expect(!resolved.isHidden(11) && resolved.isHidden(12) && resolved.isHidden(13) && resolved.isHidden(21))
     }
 
     @Test func hidesResolvedDiagramBlocksButTheirLastNewline() {
@@ -44,11 +46,14 @@ import Testing
         #expect(!resolved.isHidden(2) && resolved.isHidden(3) && resolved.isHidden(4) && !resolved.isHidden(5) && !resolved.isHidden(13) && resolved.isHidden(14) && !resolved.isHidden(15))
     }
 
-    @Test func collectsBulletsAndBlocks() {
+    /// Fenced blocks reveal as a whole, an unclosed one to its last line; what the styling hides beyond
+    /// the markers (a list item's indentation and marker) is hidden with them.
+    @Test func collectsBlocksAndWhatElseIsHidden() {
         let text = "- a\n1. b\n```\nx\n```\ntext\n~~~\nopen"
         let markers = index(text)
-        #expect(markers.bullets == [0])
         #expect(markers.blocks == [NSRange(location: 9, length: 9), NSRange(location: 24, length: 8)])
+        let hiding = MarkerIndex(tokens: MarkdownHighlighter.tokens(in: text), alsoHidden: [NSRange(location: 0, length: 2), NSRange(location: 4, length: 3)])
+        #expect(hiding.isHidden(0) && hiding.isHidden(1) && !hiding.isHidden(2) && hiding.isHidden(5))
     }
 
     @Test func revealsTheCaretLineOrTheWholeBlock() {

@@ -26,4 +26,17 @@ import Testing
         #expect(HeadingAnchors.addIDs(to: "<h1>A</h1><h1>A</h1><h1>A-1</h1>") == "<h1 id=\"a\">A</h1><h1 id=\"a-1\">A</h1><h1 id=\"a-1-1\">A-1</h1>")
         #expect(HeadingAnchors.addIDs(to: "<h2 id=\"b\">X</h2><h2>B</h2>") == "<h2 id=\"b\">X</h2><h2 id=\"b-1\">B</h2>")
     }
+
+    /// The ids of headings by their texts alone, for an editor that follows an in-page link: the ones
+    /// the page's headings get, text that looks like markup included.
+    @Test func idsOfHeadingTextsAreThePages() {
+        let texts = ["A", "A", "A-1", "Tom & Jerry", "a < b"]
+        let html = texts.map { "<h2>\(HTMLEscaping.escape($0))</h2>" }.joined()
+        let page = HeadingAnchors.addIDs(to: html)
+        let ids = HeadingAnchors.ids(for: texts)
+        #expect(ids == ["a", "a-1", "a-1-1", "tom--jerry", "a--b"])
+        for id in ids {
+            #expect(page.contains("<h2 id=\"\(id)\">"))
+        }
+    }
 }

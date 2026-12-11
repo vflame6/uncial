@@ -11,7 +11,8 @@ public struct MarkdownRenderer: Sendable {
     /// Fenced code in a language `CodeHighlighter` knows comes back with highlight.js spans. Unless
     /// `remoteContent` is allowed, references to the web on media and resource elements are disarmed
     /// (`RemoteContent.block`); links stay. An image that is not where the document says is looked
-    /// for by `attachments`. Blockquotes that start with `[!type]` become callouts (`Callouts`).
+    /// for by `attachments`. Blockquotes that start with `[!type]` become callouts (`Callouts`), and
+    /// GitHub's emoji shortcodes (`:tada:`) in the text become emoji (`EmojiShortcodes`).
     public func renderBody(_ markdown: String, baseURL: URL? = nil, sourcePositions: Bool = false, diagrams: [String: PreRenderedDiagram] = [:], remoteContent: Bool = false, attachments: AttachmentSearch = .direct) -> String {
         let (frontMatter, body) = FrontMatter.split(markdown)
         // Formulas skip cmark: its escapes and emphasis would rewrite their TeX.
@@ -21,6 +22,9 @@ public struct MarkdownRenderer: Sendable {
         html = Callouts.render(html)
         html = HeadingAnchors.addIDs(to: html)
         html = MathRenderer.render(html)
+        // After the anchors, which GitHub makes from the names (`:tada:` is `tada` in an id), and after
+        // the formulas: `$a:x:b$` is TeX until KaTeX has read it, and MathML is left alone.
+        html = EmojiShortcodes.render(html)
         html = MermaidRenderer.render(html, diagrams: diagrams)
         html = CodeHighlighter.render(html)
         if sourcePositions {
@@ -44,11 +48,14 @@ public struct MarkdownRenderer: Sendable {
     }
 
     /// Standalone HTML page with the theme's CSS inlined (Quick Look's). With `remoteContent` off it
-    /// also carries `HTMLDocument.offlinePolicy`, since nothing else guards that page.
+    /// also carries `HTMLDocument.offlinePolicy`, since nothing else guards that page. `customCSS` is the
+    /// user's stylesheet, after the theme's.
     public func renderDocument(_ markdown: String, title: String, baseURL: URL? = nil, theme: Theme = .default, diagrams: [String: PreRenderedDiagram] = [:],
-                               remoteContent: Bool = false, attachments: AttachmentSearch = .direct, appearance: PageAppearance = .system) -> String {
+                               remoteContent: Bool = false, attachments: AttachmentSearch = .direct, appearance: PageAppearance = .system,
+                               customCSS: String = "") -> String {
         HTMLDocument.wrap(body: renderBody(markdown, baseURL: baseURL, diagrams: diagrams, remoteContent: remoteContent, attachments: attachments),
-                          title: title, theme: theme, contentSecurityPolicy: remoteContent ? nil : HTMLDocument.offlinePolicy, appearance: appearance)
+                          title: title, theme: theme, contentSecurityPolicy: remoteContent ? nil : HTMLDocument.offlinePolicy, appearance: appearance,
+                          customCSS: customCSS)
     }
 
     /// A standalone page that leaves the app (File ▸ Export): no source positions or line numbers, a
@@ -58,10 +65,10 @@ public struct MarkdownRenderer: Sendable {
     /// printed by WebKit, fixed light through `appearance`.
     public func renderExport(_ markdown: String, title: String, baseURL: URL? = nil, theme: Theme = .default, diagrams: [String: PreRenderedDiagram] = [:],
                              remoteContent: Bool = false, attachments: AttachmentSearch = .direct, appearance: PageAppearance = .system,
-                             systemColors: SystemColors? = nil) -> String {
+                             systemColors: SystemColors? = nil, customCSS: String = "") -> String {
         let body = renderBody(markdown, baseURL: baseURL, diagrams: diagrams, remoteContent: remoteContent, attachments: attachments)
         return HTMLDocument.wrap(body: RemoteContent.disarmMetaEquiv(in: body), title: title, theme: theme,
                                  contentSecurityPolicy: remoteContent ? HTMLDocument.exportPolicy : HTMLDocument.offlinePolicy,
-                                 appearance: appearance, systemColors: systemColors)
+                                 appearance: appearance, systemColors: systemColors, customCSS: customCSS)
     }
 }

@@ -37,6 +37,14 @@ import UncialCore
         #expect(reload.hasSuffix("If another program changes the file while you have unsaved edits, the file's new contents replace them."))
     }
 
+    /// The Custom CSS row says whether there is a stylesheet and how long it is; blank lines are none.
+    @Test func customCSSStatusCountsTheLinesWithRules() {
+        #expect(GeneralSettingsView.customCSSStatus("") == "None")
+        #expect(GeneralSettingsView.customCSSStatus(" \n\n\t") == "None")
+        #expect(GeneralSettingsView.customCSSStatus("h1 { color: red; }\n") == "1 line")
+        #expect(GeneralSettingsView.customCSSStatus("h1 {\n  color: red;\n}\n\np { margin: 0; }") == "4 lines")
+    }
+
     @Test func commandLineStatusSaysWhereTheCommandIs() {
         #expect(GeneralSettingsView.commandLineStatus(.installed(folder: "/usr/local/bin"), translocated: false) == "Installed in /usr/local/bin")
         #expect(GeneralSettingsView.commandLineStatus(.homebrew, translocated: false) == "Installed by Homebrew")

@@ -4,7 +4,7 @@ import WebKit
 
 /// Shows the rendered document. Page JavaScript is off (Markdown is untrusted input); only
 /// app-authored scripts run: scroll position save/restore, the article body swap, the scroll
-/// observer user script and scroll-to-line (see `PreviewScripts`). Navigation is the app's own or a
+/// observer and copy-button user scripts and scroll-to-line (see `PreviewScripts`). Navigation is the app's own or a
 /// click, and with remote content off a content rule list keeps every load off the web.
 struct WebView: NSViewRepresentable {
     let body: String
@@ -17,6 +17,8 @@ struct WebView: NSViewRepresentable {
     let baseURL: URL?
     /// Whether the page may load from the web; off, `RemoteContentBlocker`'s rule list is installed first.
     let remoteContent: Bool
+    /// The user's own stylesheet, after the theme's (`AppSettings.customCSS`); a change loads the page again.
+    var customCSS = ""
     /// Where a link to a local file that is not where the document says is looked for.
     let attachments: AttachmentSearch
     /// Receives the web view so the find bar and menu commands can address it.
@@ -28,28 +30,37 @@ struct WebView: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeNSView(context: Context) -> WKWebView {
+    /// The preview's web view, driven by `coordinator`: page JavaScript off, the app's two user scripts
+    /// (the scroll observer and the copy buttons) and the handlers they post to.
+    static func makeWebView(coordinator: Coordinator, frame: NSRect = .zero) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
-        configuration.userContentController.addUserScript(
-            WKUserScript(source: PreviewScripts.observer, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
-        )
-        configuration.userContentController.add(ScriptMessageProxy(target: context.coordinator), name: PreviewScripts.messageHandlerName)
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = context.coordinator
-        webView.uiDelegate = context.coordinator
+        for script in [PreviewScripts.observer, PreviewScripts.copyButtons] {
+            configuration.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
+        for name in [PreviewScripts.messageHandlerName, PreviewScripts.copyHandlerName] {
+            configuration.userContentController.add(ScriptMessageProxy(target: coordinator), name: name)
+        }
+        let webView = WKWebView(frame: frame, configuration: configuration)
+        webView.navigationDelegate = coordinator
+        webView.uiDelegate = coordinator
         webView.allowsMagnification = true
         webView.underPageBackgroundColor = .windowBackgroundColor
         #if DEBUG
         webView.isInspectable = true
         #endif
-        context.coordinator.webView = webView
+        coordinator.webView = webView
+        return webView
+    }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let webView = Self.makeWebView(coordinator: context.coordinator)
         handle.webView = webView
         context.coordinator.onScroll = onScroll
         context.coordinator.setLineNumbers(lineNumbers)
         context.coordinator.setTextScale(textScale)
         context.coordinator.attachments = attachments
-        context.coordinator.show(body: body, title: title, theme: theme, baseURL: baseURL, remoteContent: remoteContent)
+        context.coordinator.show(body: body, title: title, theme: theme, baseURL: baseURL, remoteContent: remoteContent, customCSS: customCSS)
         context.coordinator.apply(scrollTarget)
         return webView
     }
@@ -59,7 +70,7 @@ struct WebView: NSViewRepresentable {
         context.coordinator.setLineNumbers(lineNumbers)
         context.coordinator.setTextScale(textScale)
         context.coordinator.attachments = attachments
-        context.coordinator.show(body: body, title: title, theme: theme, baseURL: baseURL, remoteContent: remoteContent)
+        context.coordinator.show(body: body, title: title, theme: theme, baseURL: baseURL, remoteContent: remoteContent, customCSS: customCSS)
         context.coordinator.apply(scrollTarget)
     }
 
@@ -72,7 +83,7 @@ struct WebView: NSViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            target?.receive(message.body)
+            target?.receive(message.body, from: message.name)
         }
     }
 
@@ -82,6 +93,7 @@ struct WebView: NSViewRepresentable {
             let theme: Theme
             let baseURL: URL?
             let remoteContent: Bool
+            let customCSS: String
         }
 
         weak var webView: WKWebView?
@@ -103,6 +115,11 @@ struct WebView: NSViewRepresentable {
         private var textScale = 1.0
         /// The rule list installed on the web view while remote content is off.
         private var blocker: WKContentRuleList?
+        /// Puts the code a copy button hands over on the pasteboard; tests take it instead.
+        var writePasteboard: (String) -> Void = { code in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(code, forType: .string)
+        }
 
         /// Page zoom for the text size; a load resets it, so `didFinish` applies it again.
         func setTextScale(_ scale: Double) {
@@ -139,7 +156,13 @@ struct WebView: NSViewRepresentable {
             }
         }
 
-        func receive(_ body: Any) {
+        /// What the app's scripts post: the line at the top of the page as it scrolls, or the code of a
+        /// block whose copy button was clicked.
+        func receive(_ body: Any, from handler: String = PreviewScripts.messageHandlerName) {
+            if handler == PreviewScripts.copyHandlerName {
+                if let code = body as? String { writePasteboard(code) }
+                return
+            }
             guard let dictionary = body as? [String: Any], let line = dictionary["line"] as? Double else { return }
             visibleLine = line
             onScroll?(line)
@@ -150,9 +173,9 @@ struct WebView: NSViewRepresentable {
             webView.evaluateJavaScript(PreviewScripts.scrollToLine(lastScrollTarget.line), completionHandler: nil)
         }
 
-        func show(body: String, title: String, theme: Theme, baseURL: URL?, remoteContent: Bool) {
+        func show(body: String, title: String, theme: Theme, baseURL: URL?, remoteContent: Bool, customCSS: String = "") {
             guard let webView else { return }
-            let newPage = Page(title: title, theme: theme, baseURL: baseURL, remoteContent: remoteContent)
+            let newPage = Page(title: title, theme: theme, baseURL: baseURL, remoteContent: remoteContent, customCSS: customCSS)
             if page != newPage {
                 let isFirstLoad = page == nil
                 page = newPage
@@ -183,7 +206,7 @@ struct WebView: NSViewRepresentable {
         /// added before a page that must stay off the web and removed before one that may load from it.
         private func loadPage(in webView: WKWebView) {
             guard let page else { return }
-            let html = HTMLDocument.wrap(body: currentBody ?? "", title: page.title, theme: page.theme, lineNumbers: lineNumbers)
+            let html = HTMLDocument.wrap(body: currentBody ?? "", title: page.title, theme: page.theme, lineNumbers: lineNumbers, customCSS: page.customCSS)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let controller = webView.configuration.userContentController
@@ -207,7 +230,8 @@ struct WebView: NSViewRepresentable {
         /// content alone left a second copy of everything after it (BUG-30).
         private func replaceBody(_ body: String, in webView: WKWebView) {
             let article = "<article class=\"markdown-body\">\n\(body)\n</article>"
-            let script = "document.body.innerHTML = \(JavaScriptLiteral.string(article));"
+            // The new code blocks get their copy buttons in the same turn, before anything is laid out.
+            let script = "document.body.innerHTML = \(JavaScriptLiteral.string(article)); \(PreviewScripts.refreshCopyButtons)"
             webView.evaluateJavaScript(script) { [weak self] _, _ in
                 self?.reapplyScrollTarget(in: webView)
             }
@@ -216,6 +240,7 @@ struct WebView: NSViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             isLoading = false
             applyLineNumbers(in: webView)
+            webView.evaluateJavaScript(PreviewScripts.refreshCopyButtons, completionHandler: nil)
             if webView.pageZoom != textScale {
                 webView.pageZoom = textScale
             }

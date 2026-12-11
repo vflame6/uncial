@@ -3,7 +3,7 @@ import Foundation
 public enum MarkdownText {
     /// The file extensions Uncial treats as Markdown (lowercase): the system's for
     /// `net.daringfireball.markdown` plus the app's exported variant type's tags.
-    public static let fileExtensions: Set<String> = ["md", "markdown", "mdown", "mkd", "mkdn", "mkdown", "mdwn", "mdtxt", "mdtext"]
+    public static let fileExtensions: Set<String> = ["md", "markdown", "mdown", "mkd", "mkdn", "mkdown", "mdwn", "mdtxt", "mdtext", "mdx", "qmd", "rmd"]
 
     /// A file's text and how to write it back.
     public struct Decoded: Equatable, Sendable {

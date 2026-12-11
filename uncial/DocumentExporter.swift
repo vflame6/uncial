@@ -9,16 +9,25 @@ nonisolated struct ExportSnapshot: Sendable {
     let theme: Theme
     let remoteContent: Bool
     let attachments: AttachmentSearch
+    /// The user's own stylesheet, after the theme's (`AppSettings.customCSS`), as in the window.
+    var customCSS = ""
+    /// An untitled document (File ▸ New): its file is a scratch file, whose folder is no place to offer.
+    var isUntitled = false
+    /// What text that came without a file is called (a Shortcuts action's input).
+    var name: String?
 
     /// The document's file name, where the export panel's name starts.
-    var fileName: String { fileURL?.lastPathComponent ?? "Untitled.md" }
+    var fileName: String { isUntitled ? UntitledDocuments.fileName : fileURL?.lastPathComponent ?? name ?? UntitledDocuments.fileName }
+    /// The folder the export panel opens in: the document's, or the panel's own choice.
+    var directory: URL? { isUntitled ? nil : fileURL?.deletingLastPathComponent() }
     /// The exported page's title: the file name without its extension.
     var title: String { (fileName as NSString).deletingPathExtension }
 }
 
 extension ExportSnapshot {
-    @MainActor init(model: DocumentViewModel) {
-        self.init(text: model.text, fileURL: model.fileURL, theme: model.theme, remoteContent: model.remoteContent, attachments: model.attachmentSearch)
+    @MainActor init(model: DocumentViewModel, customCSS: String = "") {
+        self.init(text: model.text, fileURL: model.fileURL, theme: model.theme, remoteContent: model.remoteContent, attachments: model.attachmentSearch,
+                  customCSS: customCSS, isUntitled: model.isUntitled)
     }
 }
 
@@ -37,7 +46,7 @@ final class DocumentExporter {
     func run(_ snapshot: ExportSnapshot, settings: AppSettings, window: NSWindow?) {
         guard !isRunning else { return }
         isRunning = true
-        let export = ExportPanel(format: settings.exportFormat, documentName: snapshot.fileName, directory: snapshot.fileURL?.deletingLastPathComponent())
+        let export = ExportPanel(format: settings.exportFormat, documentName: snapshot.fileName, directory: snapshot.directory)
         export.begin(on: window) { [self] choice in
             guard let choice else {
                 isRunning = false
@@ -74,7 +83,7 @@ final class DocumentExporter {
         let html = await Task.detached(priority: .userInitiated) {
             MarkdownRenderer().renderExport(snapshot.text, title: snapshot.title, baseURL: snapshot.fileURL, theme: snapshot.theme, diagrams: diagrams,
                                             remoteContent: snapshot.remoteContent, attachments: snapshot.attachments,
-                                            appearance: appearance, systemColors: systemColors)
+                                            appearance: appearance, systemColors: systemColors, customCSS: snapshot.customCSS)
         }.value
         switch format {
         case .html:
@@ -84,9 +93,33 @@ final class DocumentExporter {
         }
     }
 
-    private static func showAlert(_ error: Error, _ window: NSWindow?) {
+    /// Tells the user a print failed; tests listen here instead.
+    @ObservationIgnored var reportPrintError: @MainActor (Error, NSWindow?) -> Void = { error, window in
+        DocumentExporter.showAlert(error, window, message: String(localized: "Couldn’t Print"))
+    }
+    /// Prints a snapshot through the print panel (`DocumentPrinter`); tests print in its place.
+    @ObservationIgnored var printDocument: @MainActor (ExportSnapshot, NSWindow?) async throws -> Void = { snapshot, window in
+        try await DocumentPrinter().print(snapshot, on: window)
+    }
+
+    /// File ▸ Print…: the document's numbered PDF, as an export writes it, through the print panel on a
+    /// sheet over `window`. One at a time with exports: both wait on `isRunning`.
+    func print(_ snapshot: ExportSnapshot, window: NSWindow?) {
+        guard !isRunning else { return }
+        isRunning = true
+        Task {
+            defer { isRunning = false }
+            do {
+                try await printDocument(snapshot, window)
+            } catch {
+                reportPrintError(error, window)
+            }
+        }
+    }
+
+    private static func showAlert(_ error: Error, _ window: NSWindow?, message: String = String(localized: "Couldn’t Export")) {
         let alert = NSAlert()
-        alert.messageText = "Couldn’t Export"
+        alert.messageText = message
         alert.informativeText = error.localizedDescription
         if let window {
             alert.beginSheetModal(for: window)

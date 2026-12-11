@@ -11,7 +11,7 @@ final class RecentDocumentsMenu: NSObject, NSMenuDelegate {
     /// The defaults reach the shared document controller only when called: `NSDocumentController.shared`
     /// asked for before SwiftUI installs its own controller would be a plain one, and SwiftUI's launch then
     /// crashes.
-    init(urls: @escaping () -> [URL] = { NSDocumentController.shared.recentDocumentURLs },
+    init(urls: @escaping () -> [URL] = { RecentDocumentsMenu.listed(NSDocumentController.shared.recentDocumentURLs) },
          open: @escaping (URL) -> Void = { RecentDocumentsMenu.openDocument($0) },
          clear: @escaping () -> Void = { NSDocumentController.shared.clearRecentDocuments(nil) }) {
         self.urls = urls
@@ -41,7 +41,7 @@ final class RecentDocumentsMenu: NSObject, NSMenuDelegate {
         if !urls.isEmpty {
             menu.addItem(.separator())
         }
-        let clear = NSMenuItem(title: "Clear Menu", action: #selector(clearItems(_:)), keyEquivalent: "")
+        let clear = NSMenuItem(title: String(localized: "Clear Menu"), action: #selector(clearItems(_:)), keyEquivalent: "")
         clear.target = self
         clear.isEnabled = !urls.isEmpty
         menu.addItem(clear)
@@ -51,6 +51,12 @@ final class RecentDocumentsMenu: NSObject, NSMenuDelegate {
     func menuHasKeyEquivalent(_ menu: NSMenu, for event: NSEvent, target: AutoreleasingUnsafeMutablePointer<AnyObject?>,
                               action: UnsafeMutablePointer<Selector?>) -> Bool {
         false
+    }
+
+    /// The recent documents the menu lists: all but the scratch files of untitled documents, which the
+    /// document controller notes like every document it opens and which go with their window.
+    nonisolated static func listed(_ urls: [URL], untitled: UntitledDocuments = .shared) -> [URL] {
+        urls.filter { !untitled.holds($0) }
     }
 
     /// Each document's display name (extension shown as Finder shows it), followed by “ — ” and its
@@ -63,12 +69,10 @@ final class RecentDocumentsMenu: NSObject, NSMenuDelegate {
         }
     }
 
+    /// Through `DocumentOpener`: a file the `uncial` command opened as Markdown whatever its type
+    /// (git's `COMMIT_EDITMSG`) is in the list too.
     static func openDocument(_ url: URL) {
-        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
-            if let error {
-                NSAlert(error: error).runModal()
-            }
-        }
+        DocumentOpener.open(url)
     }
 
     @objc private func openItem(_ sender: NSMenuItem) {

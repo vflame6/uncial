@@ -41,6 +41,22 @@ public enum HeadingAnchors {
         return output
     }
 
+    /// The ids `addIDs` gives headings with these texts, in order, none of which brings an id of its
+    /// own: what an editor needs to find the heading an in-page link names.
+    public static func ids(for texts: [String]) -> [String] {
+        var used: [String: Int] = [:]
+        return texts.map { text in
+            let base = slug(for: HTMLEscaping.escape(text))
+            var id = base
+            while let count = used[base], used[id] != nil {
+                used[base] = count + 1
+                id = "\(base)-\(count + 1)"
+            }
+            used[id] = 0
+            return id
+        }
+    }
+
     /// The quoted value of the attribute whose `name=` `match` found.
     private static func value(after match: NSTextCheckingResult, in attributes: String) -> String? {
         let rest = (attributes as NSString).substring(from: NSMaxRange(match.range)).drop { $0 == " " }

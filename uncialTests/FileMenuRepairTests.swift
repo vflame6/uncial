@@ -27,7 +27,7 @@ import Testing
     @Test func hidesTheStockNewAndMakesTheEmptyItemOpenRecent() throws {
         let new = Self.item("New", #selector(NSDocumentController.newDocument(_:)))
         let empty = NSMenuItem()
-        let file = menu([Self.item("New…"), new, Self.item("Open…", Self.openDocument), empty, .separator(), Self.item("Close")])
+        let file = menu([Self.item("New"), new, Self.item("Open…", Self.openDocument), empty, .separator(), Self.item("Close")])
         let before = file.items
         let repair = FileMenuRepair()
         repair.repair(file)

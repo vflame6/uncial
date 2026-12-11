@@ -24,6 +24,7 @@ import UncialCore
         #expect(settings.autoPairing == true)
         #expect(settings.continueLists == true)
         #expect(settings.showStatusBar == false)
+        #expect(settings.showOutline == false)
         #expect(settings.readableLineWidth == true)
         #expect(settings.autosave == false)
         #expect(settings.externalChangePolicy == .ask)
@@ -34,6 +35,7 @@ import UncialCore
         #expect(settings.attachmentSearch == AttachmentSearch())
         #expect(settings.attachmentDestination == .attachmentsFolder)
         #expect(settings.exportFormat == .pdf)
+        #expect(settings.customCSS == "")
         #expect(settings.splitRatio == 0.5)
         #expect(settings.textSize == nil && settings.effectiveTextSize == 13 && settings.textScale == 1)
         #expect(settings.hasCompletedFirstRun == false)
@@ -51,6 +53,7 @@ import UncialCore
         settings.autoPairing = false
         settings.continueLists = false
         settings.showStatusBar = true
+        settings.showOutline = true
         settings.readableLineWidth = false
         settings.autosave = true
         settings.externalChangePolicy = .reload
@@ -60,6 +63,7 @@ import UncialCore
         settings.attachmentSearchBoundary = .root
         settings.attachmentDestination = .nearestAttachmentsFolder
         settings.exportFormat = .html
+        settings.customCSS = "h1 { color: red; }\n"
         settings.splitRatio = 0.35
         settings.textSize = 20
         settings.markFirstRunCompleted()
@@ -73,6 +77,7 @@ import UncialCore
         #expect(reloaded.autoPairing == false)
         #expect(reloaded.continueLists == false)
         #expect(reloaded.showStatusBar == true)
+        #expect(reloaded.showOutline == true)
         #expect(reloaded.readableLineWidth == false)
         #expect(reloaded.autosave == true)
         #expect(reloaded.externalChangePolicy == .reload)
@@ -80,6 +85,7 @@ import UncialCore
         #expect(reloaded.attachmentSearch == AttachmentSearch(directoryName: "assets", searchesParents: false, boundary: .root))
         #expect(reloaded.attachmentDestination == .nearestAttachmentsFolder)
         #expect(reloaded.exportFormat == .html)
+        #expect(reloaded.customCSS == "h1 { color: red; }\n")
         #expect(reloaded.splitRatio == 0.35)
         #expect(reloaded.textSize == 20)
         #expect(reloaded.hasCompletedFirstRun == true)

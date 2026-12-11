@@ -1,27 +1,26 @@
 import Foundation
 
-/// What the inline presentation hides and reveals: the delimiter ranges of every construct, the
-/// bullets it re-draws, and the fenced blocks (``` and `$$`) that reveal as a whole when the caret
-/// is inside. Image markers hide only for the images that loaded (`resolvedImages`: token
-/// locations). A diagram whose picture is drawn (`resolvedDiagrams`: opening fence locations) hides entirely
-/// except for its last newline, which keeps one line for the picture to hang under; a formula whose
-/// picture is drawn (`resolvedMath`: token or block start → anchor) hides everything but its anchor,
-/// the one character laid out as a box of the picture's size.
+/// What the inline presentation hides and reveals: the delimiter ranges of every construct and the
+/// blocks that reveal as a whole when the caret is inside (fenced code, `$$` blocks, callouts, tables).
+/// An image whose picture is drawn (`resolvedImages`: token locations) hides but for its first
+/// character, which the picture rides on; so does a formula (`resolvedMath`: token or block start →
+/// anchor), and a diagram (`resolvedDiagrams`: opening fence locations) hides whole, its anchor being
+/// laid out as a picture all the same. `alsoHidden` is what the styling hides beyond the markers
+/// (`InlineStyle.Resolved.hidden`): the indentation and markers of list items, fence lines, a table
+/// under its picture.
 nonisolated struct MarkerIndex: Equatable {
     static let empty = MarkerIndex(tokens: [])
 
     /// Sorted, non-overlapping.
     let hidden: [NSRange]
-    /// Character indexes of `-`, `*` and `+` list markers, drawn as bullets.
-    let bullets: Set<Int>
     /// Fenced code and math blocks including both fence lines (an unclosed one runs to its last line),
-    /// and callouts: what reveals as a whole.
+    /// callouts and tables: what reveals as a whole.
     let blocks: [NSRange]
 
-    /// `calloutBlocks` (`MarkdownHighlighter.calloutBlocks`) reveal as a whole too.
-    init(tokens: [MarkdownHighlighter.Token], resolvedImages: Set<Int> = [], resolvedDiagrams: Set<Int> = [], resolvedMath: [Int: Int] = [:], calloutBlocks: [NSRange] = []) {
-        var hidden: [NSRange] = []
-        var bullets: Set<Int> = []
+    /// `calloutBlocks` (`MarkdownHighlighter.calloutBlocks`, and the tables) reveal as a whole too.
+    init(tokens: [MarkdownHighlighter.Token], resolvedImages: Set<Int> = [], resolvedDiagrams: Set<Int> = [], resolvedMath: [Int: Int] = [:],
+         calloutBlocks: [NSRange] = [], alsoHidden: [NSRange] = []) {
+        var hidden: [NSRange] = alsoHidden
         var blocks: [NSRange] = []
         var blockStart: Int?
         var blockEnd = 0
@@ -42,10 +41,8 @@ nonisolated struct MarkerIndex: Equatable {
             case .frontMatter:
                 continue
             case .image:
-                if resolvedImages.contains(token.range.location) { hidden += token.markers }
+                if resolvedImages.contains(token.range.location) { hidden += Self.excluding(token.range.location, from: token.range) }
                 continue
-            case .listItem(let bullet, _):
-                if let bullet { bullets.insert(bullet) }
             case .fence, .mathFence:
                 if let start = blockStart {
                     blockStart = nil
@@ -73,8 +70,7 @@ nonisolated struct MarkerIndex: Equatable {
         if let start = blockStart {
             _ = close(start, at: blockEnd)
         }
-        self.hidden = Self.merged(hidden)
-        self.bullets = bullets
+        self.hidden = Self.merged(hidden.filter { $0.length > 0 })
         self.blocks = blocks + calloutBlocks
     }
 

@@ -2,8 +2,8 @@ import Foundation
 
 /// Settings the app shares with its sandboxed Quick Look extensions through the App Group
 /// container: a small plist, because `UserDefaults(suiteName:)` does not resolve to the group
-/// container for an unsandboxed app. Holds the theme, whether remote content may load, and the
-/// appearance (System / Light / Dark).
+/// container for an unsandboxed app. Holds the theme, whether remote content may load, the
+/// appearance (System / Light / Dark) and the user's stylesheet.
 public enum SharedSettings {
     /// Team-ID-prefixed so macOS needs no provisioning profile and shows no consent prompt.
     public static let groupIdentifier = "XWTLHG45H7.com.maksimradaev.uncial"
@@ -11,6 +11,7 @@ public enum SharedSettings {
     static let themeKey = "theme"
     static let remoteContentKey = "remoteContent"
     static let appearanceKey = "appearance"
+    static let customCSSKey = "customCSS"
 
     /// The group container, or nil when the process lacks the entitlement.
     public static func containerURL() -> URL? {
@@ -31,9 +32,15 @@ public enum SharedSettings {
         (read(from: directory)[appearanceKey] as? String).flatMap(PageAppearance.init(rawValue:))
     }
 
-    public static func write(theme: Theme, remoteContent: Bool, appearance: PageAppearance, to directory: URL) throws {
+    /// The stylesheet the user adds after the theme's (Settings ▸ General ▸ Custom CSS); nil when never
+    /// written (before it existed), empty when there is none.
+    public static func readCustomCSS(from directory: URL) -> String? {
+        read(from: directory)[customCSSKey] as? String
+    }
+
+    public static func write(theme: Theme, remoteContent: Bool, appearance: PageAppearance, customCSS: String, to directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let plist: [String: Any] = [themeKey: theme.rawValue, remoteContentKey: remoteContent, appearanceKey: appearance.rawValue]
+        let plist: [String: Any] = [themeKey: theme.rawValue, remoteContentKey: remoteContent, appearanceKey: appearance.rawValue, customCSSKey: customCSS]
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         try data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
     }

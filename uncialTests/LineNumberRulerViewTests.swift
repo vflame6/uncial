@@ -30,41 +30,48 @@ import Testing
     }
 
     /// A number sits on its line's baseline: Live Preview lines have room above their text (the page's
-    /// line height, the band around the caret's lines), which a number drawn at the line's top misses.
-    /// An empty line's number sits where a line of text in its style would have its baseline.
+    /// line height), which a number drawn at the line's top misses. A blank line there has no height
+    /// and no number, as on the page, where only blocks are numbered; with the caret on it, it has both.
     @Test func numbersSitOnTheirLinesBaseline() {
         // "one\n" 0–3, "two\n" 4–7, "\n" 8, "four" 9–12.
-        let textView = editor("one\ntwo\n\nfour", presentation: .inline, caret: 5, width: 500, tracksWidth: true)
-        let ruler = ruler(for: textView)
-        let layoutManager = textView.layoutManager!
-        layoutManager.ensureLayout(for: textView.textContainer!)
+        for caret in [5, 8] {
+            let textView = editor("one\ntwo\n\nfour", presentation: .inline, caret: caret, width: 500, tracksWidth: true)
+            let ruler = ruler(for: textView)
+            let layoutManager = textView.layoutManager!
+            layoutManager.ensureLayout(for: textView.textContainer!)
 
-        let rep = ruler.bitmapImageRepForCachingDisplay(in: ruler.bounds)!
-        ruler.cacheDisplay(in: ruler.bounds, to: rep)
-        let scale = CGFloat(rep.pixelsHigh) / ruler.bounds.height
-        let background = rep.colorAt(x: 1, y: 1)
-        func inRuler(_ y: CGFloat) -> CGFloat {
-            ruler.convert(NSPoint(x: 0, y: y + textView.textContainerInset.height), from: textView).y
-        }
-        func fragment(_ index: Int) -> NSRect {
-            layoutManager.lineFragmentRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: index), effectiveRange: nil)
-        }
-        /// The lowest inked row inside the line: where the number's digits stand.
-        func digitsBottom(_ index: Int) -> CGFloat? {
-            var lowest: CGFloat?
-            for row in Int(inRuler(fragment(index).minY) * scale)..<Int(inRuler(fragment(index).maxY) * scale)
-            where (0..<rep.pixelsWide).contains(where: { rep.colorAt(x: $0, y: row) != background }) {
-                lowest = CGFloat(row + 1) / scale
+            let rep = ruler.bitmapImageRepForCachingDisplay(in: ruler.bounds)!
+            ruler.cacheDisplay(in: ruler.bounds, to: rep)
+            let scale = CGFloat(rep.pixelsHigh) / ruler.bounds.height
+            let background = rep.colorAt(x: 1, y: 1)
+            func inRuler(_ y: CGFloat) -> CGFloat {
+                ruler.convert(NSPoint(x: 0, y: y + textView.textContainerOrigin.y), from: textView).y
             }
-            return lowest
+            func used(_ index: Int) -> NSRect {
+                layoutManager.lineFragmentUsedRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: index), effectiveRange: nil)
+            }
+            /// The lowest inked row inside the line's box: where the number's digits stand.
+            func digitsBottom(_ index: Int) -> CGFloat? {
+                var lowest: CGFloat?
+                for row in Int(inRuler(used(index).minY) * scale)..<Int(inRuler(used(index).maxY) * scale)
+                where (0..<rep.pixelsWide).contains(where: { rep.colorAt(x: $0, y: row) != background }) {
+                    lowest = CGFloat(row + 1) / scale
+                }
+                return lowest
+            }
+            for index in [0, 4, 9] {
+                let glyph = layoutManager.glyphIndexForCharacter(at: index)
+                let baseline = inRuler(layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY + layoutManager.location(forGlyphAt: glyph).y)
+                #expect(digitsBottom(index).map { abs($0 - baseline) <= 1.5 } ?? false, "caret \(caret), line at \(index): digits end at \(String(describing: digitsBottom(index))), text baseline \(baseline)")
+            }
+            if caret == 8 {
+                // The caret's empty line: the source font's baseline in its line box.
+                let line = try? #require(textView.textStorage?.attribute(.pageLine, at: 8, effectiveRange: nil) as? PageLine)
+                let empty = inRuler(used(8).minY + (line?.baseline ?? 0))
+                #expect(digitsBottom(8).map { abs($0 - empty) <= 1.5 } ?? false, "empty line: digits end at \(String(describing: digitsBottom(8))), expected \(empty)")
+            } else {
+                #expect(used(8).height == 0 && digitsBottom(8) == nil)
+            }
         }
-        for index in [0, 4, 9] {
-            let baseline = inRuler(fragment(index).minY + layoutManager.location(forGlyphAt: layoutManager.glyphIndexForCharacter(at: index)).y)
-            #expect(digitsBottom(index).map { abs($0 - baseline) <= 1.5 } ?? false, "line at \(index): digits end at \(String(describing: digitsBottom(index))), text baseline \(baseline)")
-        }
-        // The empty line is a rendered line like "one": the same baseline in its fragment.
-        let rendered = layoutManager.location(forGlyphAt: 0).y
-        let empty = inRuler(fragment(8).minY + rendered)
-        #expect(digitsBottom(8).map { abs($0 - empty) <= 1.5 } ?? false, "empty line: digits end at \(String(describing: digitsBottom(8))), expected \(empty)")
     }
 }

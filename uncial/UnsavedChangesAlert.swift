@@ -12,11 +12,11 @@ enum UnsavedChangesAlert {
     /// Buttons in AppKit's own order: Save (default) and Cancel on the right, Don't Save (⌘D) at the left.
     static func makeAlert(documentName: String) -> NSAlert {
         let alert = NSAlert()
-        alert.messageText = "Do you want to save the changes made to the document “\(documentName)”?"
-        alert.informativeText = "Your changes will be lost if you don’t save them."
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
-        let discard = alert.addButton(withTitle: "Don't Save")
+        alert.messageText = String(localized: "Do you want to save the changes made to the document “\(documentName)”?")
+        alert.informativeText = String(localized: "Your changes will be lost if you don’t save them.")
+        alert.addButton(withTitle: String(localized: "Save"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        let discard = alert.addButton(withTitle: String(localized: "Don't Save"))
         discard.hasDestructiveAction = true
         discard.keyEquivalent = "d"
         discard.keyEquivalentModifierMask = .command
@@ -25,10 +25,10 @@ enum UnsavedChangesAlert {
 
     static func makeRevertAlert(documentName: String) -> NSAlert {
         let alert = NSAlert()
-        alert.messageText = "Do you want to revert to the saved version of “\(documentName)”?"
-        alert.informativeText = "Your unsaved changes will be lost."
-        alert.addButton(withTitle: "Revert")
-        alert.addButton(withTitle: "Cancel")
+        alert.messageText = String(localized: "Do you want to revert to the saved version of “\(documentName)”?")
+        alert.informativeText = String(localized: "Your unsaved changes will be lost.")
+        alert.addButton(withTitle: String(localized: "Revert"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
         return alert
     }
 
@@ -36,10 +36,10 @@ enum UnsavedChangesAlert {
     /// or Reload, which drops them.
     static func makeExternalChangeAlert(documentName: String) -> NSAlert {
         let alert = NSAlert()
-        alert.messageText = "The file “\(documentName)” was changed by another application."
-        alert.informativeText = "This window has unsaved edits. Keep them, and the file’s new contents are replaced when you save; or reload the file and lose the edits."
-        alert.addButton(withTitle: "Keep My Edits")
-        let reload = alert.addButton(withTitle: "Reload")
+        alert.messageText = String(localized: "The file “\(documentName)” was changed by another application.")
+        alert.informativeText = String(localized: "This window has unsaved edits. Keep them, and the file’s new contents are replaced when you save; or reload the file and lose the edits.")
+        alert.addButton(withTitle: String(localized: "Keep My Edits"))
+        let reload = alert.addButton(withTitle: String(localized: "Reload"))
         reload.hasDestructiveAction = true
         return alert
     }

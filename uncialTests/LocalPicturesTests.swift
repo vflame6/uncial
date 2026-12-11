@@ -34,27 +34,28 @@ import Testing
         #expect(pictures.picture(at: url) === picture)
     }
 
-    /// A screenshot from a Retina screen takes its size in points, and its bitmap is no larger than
-    /// Live Preview draws it (480 points high at most, at the screen's scale).
+    /// A picture is as large as the page has it, a point per pixel whatever resolution the file names
+    /// (a Retina screenshot too), and its bitmap is no larger than Live Preview draws it: the widest
+    /// column at the screen's scale.
     @Test func keepsBitmapsAtTheSizeTheyAreDrawn() async throws {
         let url = try png("shot.png", width: 2880, height: 1800, dpi: 144)
         let pictures = LocalPictures(scale: 2)
         let picture = try #require(pictures.picture(at: url))
-        #expect(picture.size == NSSize(width: 1440, height: 900))
+        #expect(picture.size == NSSize(width: 2880, height: 1800))
         await eventually { !picture.representations.isEmpty }
-        #expect(pixels(picture) == NSSize(width: 1536, height: 960))
-        #expect(picture.representations.first?.size == NSSize(width: 1440, height: 900))
+        #expect(pixels(picture) == NSSize(width: 2048, height: 1280))
+        #expect(picture.representations.first?.size == NSSize(width: 2880, height: 1800))
     }
 
     /// Bitmaps are decoded ahead while they fit the budget; past it a picture gets its bitmap when it is
     /// drawn, and one that was not drawn lately gives its own up.
     @Test func keepsWithinItsBudget() async throws {
-        // 960 × 480 pixels each once decoded: 1.8 MB.
+        // 1000 × 500 pixels each once decoded: 2 MB.
         let urls = try (1...4).map { try png("p\($0).png", width: 1000, height: 500) }
         let pictures = LocalPictures(budget: 4_000_000, scale: 1)
         let all = try urls.map { try #require(pictures.picture(at: $0)) }
         await eventually { !all[0].representations.isEmpty && !all[1].representations.isEmpty }
-        #expect(pixels(all[0]) == NSSize(width: 960, height: 480))
+        #expect(pixels(all[0]) == NSSize(width: 1000, height: 500))
         try await Task.sleep(for: .milliseconds(150))
         #expect(all[2].representations.isEmpty && all[3].representations.isEmpty)
         pictures.willDraw(all[0])

@@ -65,7 +65,7 @@ final class LineNumberRulerView: NSRulerView {
         guard let textView, let layoutManager = textView.layoutManager, let container = textView.textContainer else { return }
         let style = textView.style
         let lineIndex = textView.lineIndex
-        let inset = textView.textContainerInset
+        let inset = NSSize(width: textView.textContainerOrigin.x, height: textView.textContainerOrigin.y)
         let caretLine = lineIndex.line(at: textView.selectedRange().location)
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .right
@@ -90,7 +90,9 @@ final class LineNumberRulerView: NSRulerView {
             let fragment = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &fragmentGlyphs)
             guard fragmentGlyphs.length > 0 else { break }
             let line = lineIndex.line(at: layoutManager.characterIndexForGlyph(at: fragmentGlyphs.location))
-            if line != lastLine {
+            // A line without height (Live Preview's blank lines, the lines hidden under a picture) has
+            // no number, as on the page, where only blocks have one.
+            if line != lastLine, layoutManager.lineFragmentUsedRect(forGlyphAt: fragmentGlyphs.location, effectiveRange: nil).height > 0.5 {
                 draw(line: line, fragment: fragment, baseline: Self.baseline(ofFragment: fragment, at: fragmentGlyphs.location, in: layoutManager))
                 lastLine = line
             }
@@ -102,8 +104,8 @@ final class LineNumberRulerView: NSRulerView {
     }
 
     /// The baseline of a fragment's text from its top: the first glyph's, or for an empty line, whose
-    /// line break glyph reports the bottom of the line instead (probed 2026-09-26), where its font sits
-    /// in the used rect: below the extra room a line height multiple puts above the text.
+    /// line break glyph reports the bottom of the line instead (probed 2026-09-26), the one the line's
+    /// look gives it (`PageLine`, in Live Preview) or where its font sits in the used rect.
     static func baseline(ofFragment fragment: NSRect, at glyph: Int, in layoutManager: NSLayoutManager) -> CGFloat {
         guard let storage = layoutManager.textStorage else { return 0 }
         let character = layoutManager.characterIndexForGlyph(at: glyph)
@@ -113,8 +115,9 @@ final class LineNumberRulerView: NSRulerView {
             return layoutManager.location(forGlyphAt: glyph).y
         }
         let used = layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
-        let multiple = (storage.attribute(.paragraphStyle, at: character, effectiveRange: nil) as? NSParagraphStyle)?.lineHeightMultiple ?? 0
-        let extra = multiple > 1 ? layoutManager.defaultLineHeight(for: font) * (multiple - 1) : 0
-        return used.minY - fragment.minY + extra + layoutManager.defaultBaselineOffset(for: font)
+        if let line = storage.attribute(.pageLine, at: character, effectiveRange: nil) as? PageLine {
+            return used.minY - fragment.minY + line.baseline
+        }
+        return used.minY - fragment.minY + layoutManager.defaultBaselineOffset(for: font)
     }
 }

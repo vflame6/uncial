@@ -1,0 +1,260 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "%@ Outline %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ Outline %2$@"
+          }
+        }
+      }
+    },
+    "%@ Pasted or dropped files the document already reaches, such as those in its folder and other notes, are linked where they are; %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ Pasted or dropped files the document already reaches, such as those in its folder and other notes, are linked where they are; %2$@"
+          }
+        }
+      }
+    },
+    "%@ belongs to another program" : {},
+    "%lld lines" : {},
+    "%lld pt" : {},
+    "1 line" : {},
+    "A footer with the current mode and the document's line, word and character counts. Markdown markers such as # and * are not words; spaces and line breaks count as characters." : {},
+    "A missing image or linked file is looked for in the %@ folder next to the document, then in the folders above it and their %@ folders, up to %@." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "A missing image or linked file is looked for in the %1$@ folder next to the document, then in the folders above it and their %2$@ folders, up to %3$@."
+          }
+        }
+      }
+    },
+    "A missing image or linked file is looked for in the %@ folder next to the document." : {},
+    "A missing image or linked file is looked for in the folders above the document, up to %@." : {},
+    "A missing image or linked file is not looked for elsewhere." : {},
+    "A native Markdown reader and editor for macOS, with Quick Look preview and thumbnail extensions." : {},
+    "About" : {},
+    "About %@" : {},
+    "Actual Size" : {},
+    "Appearance" : {},
+    "Applies to .md, .markdown and related files. Changing the default can take a few seconds." : {},
+    "Applies to documents you open next. Switch any window with %@, or cycle with %@." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Applies to documents you open next. Switch any window with %1$@, or cycle with %2$@."
+          }
+        }
+      }
+    },
+    "Ask" : {},
+    "Attachments" : {},
+    "Attachments folder" : {},
+    "Attachments folder next to the document" : {},
+    "Bold" : {},
+    "Bulleted List" : {},
+    "Can't Read Document" : {},
+    "Cancel" : {},
+    "Checking…" : {},
+    "Clear Menu" : {},
+    "Close" : {},
+    "Close All" : {},
+    "Close brackets, quotes and Markdown markers automatically" : {},
+    "Closing brackets, quotes and markers are inserted after the cursor and typed over when you reach them. Return in a list or quote starts the next item and ends an empty one. Line numbers also show in the rendered page." : {},
+    "Command Line" : {},
+    "Continue lists and quotes on Return" : {},
+    "Convert ${file} to ${format}" : {},
+    "Convert Markdown" : {},
+    "Couldn't reload: %@" : {},
+    "Couldn't save: %@" : {},
+    "Couldn’t Export" : {},
+    "Couldn’t Print" : {},
+    "Custom" : {},
+    "Custom CSS" : {},
+    "Custom CSS is added after the theme’s styles in windows, exports and Quick Look. Live Preview does not read it." : {},
+    "Dark" : {},
+    "Decrease Heading Level" : {},
+    "Default app" : {},
+    "Default app: %@" : {},
+    "Default mode" : {},
+    "Disabled" : {},
+    "Do you want to revert to the saved version of “%@”?" : {},
+    "Do you want to save the changes made to the document “%@”?" : {},
+    "Don't Save" : {},
+    "Done" : {},
+    "Edit" : {},
+    "Edited" : {},
+    "Editing" : {},
+    "Editor" : {},
+    "Editor Mode" : {},
+    "Editor mode: %@" : {},
+    "Edits are written to the file half a second after you stop typing." : {},
+    "Edits are written when you save with %@. Closing a window, quitting or reloading with unsaved edits asks first." : {},
+    "Edit…" : {},
+    "Enabled. Finder previews and thumbnails render Markdown." : {},
+    "Export" : {},
+    "Export…" : {},
+    "File" : {},
+    "Files" : {},
+    "Find" : {},
+    "Find Next" : {},
+    "Find Next (%@)" : {},
+    "Find Previous" : {},
+    "Find Previous (%@)" : {},
+    "Find and Replace…" : {},
+    "Find…" : {},
+    "First attachments folder found above" : {},
+    "Format" : {},
+    "General" : {},
+    "GitHub-flavored Markdown by cmark-gfm, math by KaTeX, diagrams by beautiful-mermaid and mermaid." : {},
+    "HTML" : {},
+    "Home folder" : {},
+    "If another program changes the file while you have unsaved edits, Uncial asks whether to keep them or reload." : {},
+    "If another program changes the file while you have unsaved edits, the file's new contents replace them." : {},
+    "If another program changes the file while you have unsaved edits, your edits replace its new contents at the next save." : {},
+    "If the file changes while you have unsaved edits" : {},
+    "Increase Heading Level" : {},
+    "Indent" : {},
+    "Inline Code" : {},
+    "Installed by Homebrew" : {},
+    "Installed in %@" : {},
+    "Italic" : {},
+    "Keep My Edits" : {},
+    "Keep my edits" : {},
+    "Light" : {},
+    "Limit line width to a readable column" : {},
+    "Link" : {},
+    "Live Preview" : {},
+    "Load images and other files from the web" : {},
+    "Mark as Done" : {},
+    "Markdown File" : {},
+    "Markdown rendered in place; the line with the cursor shows its source." : {},
+    "Markdown source beside the rendered document, updating as you type." : {},
+    "Markdown source only." : {},
+    "Move Line Down" : {},
+    "Move Line Up" : {},
+    "Move Uncial to the Applications folder first" : {},
+    "New" : {},
+    "New attachments go to" : {},
+    "No Headings" : {},
+    "None" : {},
+    "Not installed" : {},
+    "Numbered List" : {},
+    "Off, a document's references to the web (images, media, style sheets) stay unloaded in the window, in Live Preview and in Quick Look, so opening a file tells no server about it. Links still open in your browser when you click them." : {},
+    "Open ${files} in Uncial" : {},
+    "Open in Uncial" : {},
+    "Opens Markdown files in Uncial, each in its own window." : {},
+    "Opens another copy of Uncial: %@" : {},
+    "Open…" : {},
+    "Outdent" : {},
+    "Outline" : {},
+    "PDF" : {},
+    "Previews with Space and thumbnails in Finder, Open panels and Get Info, rendered by the extensions inside this copy of Uncial. Keep the app in /Applications." : {},
+    "Print…" : {},
+    "Privacy" : {},
+    "Puts the text where the rendered page has it: the theme’s column, centered. Split View and Raw Editor always use the full width." : {},
+    "Quick Look" : {},
+    "Quit Uncial" : {},
+    "Raw Editor" : {},
+    "Read Only" : {},
+    "Reload" : {},
+    "Reload the file" : {},
+    "Rendered document only." : {},
+    "Renders a Markdown file as Uncial shows it, in the theme chosen in its settings: a PDF with page numbers, or one HTML page that carries its pictures and styles." : {},
+    "Revert" : {},
+    "Save" : {},
+    "Save changes automatically" : {},
+    "Saving" : {},
+    "Search the folders above the document" : {},
+    "Settings…" : {},
+    "Shortcuts" : {},
+    "Show Outline" : {},
+    "Show line numbers" : {},
+    "Show status bar" : {},
+    "Skip" : {},
+    "Source" : {},
+    "Source pane width" : {},
+    "Split View" : {},
+    "Status unknown" : {},
+    "Stop at" : {},
+    "Strikethrough" : {},
+    "Sync scrolling between source and preview" : {},
+    "System" : {},
+    "System root" : {},
+    "Take a minute to set things up. Everything here can be changed later in Settings (⌘,)." : {},
+    "Task List" : {},
+    "Text" : {},
+    "Text size" : {},
+    "The document's folder" : {},
+    "The editor and the rendered page scale together, like zooming: %@ and %@ in the View menu change the size, %@ returns to the system size. Quick Look always uses the system size." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "The editor and the rendered page scale together, like zooming: %1$@ and %2$@ in the View menu change the size, %3$@ returns to the system size. Quick Look always uses the system size."
+          }
+        }
+      }
+    },
+    "The file “%@” was changed by another application." : {},
+    "The source gets %@ of the width and the preview %@ whenever a window enters Split View. Dragging the divider changes a window until it leaves Split View." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "The source gets %1$@ of the width and the preview %2$@ whenever a window enters Split View. Dragging the divider changes a window until it leaves Split View."
+          }
+        }
+      }
+    },
+    "Theme" : {},
+    "These rules follow the theme’s, so they win over it: `.markdown-body { max-width: 900px; }` widens the page, `h1 { color: tomato; }` colors a heading." : {},
+    "This window has unsaved edits. Keep them, and the file’s new contents are replaced when you save; or reload the file and lose the edits." : {},
+    "Toggle Editor Mode" : {},
+    "Type `uncial note.md` in Terminal to open a note in Uncial; a note that does not exist yet is created. The command opens this copy of Uncial, so keep the app in /Applications." : {},
+    "Uncial" : {},
+    "Uncial is the default app for Markdown files" : {},
+    "Uncial wants to install the uncial command in %@." : {},
+    "Uncial wants to remove the uncial command from %@." : {},
+    "Untitled" : {},
+    "Use Selection for Find" : {},
+    "Version %@" : {},
+    "View" : {},
+    "View on GitHub" : {},
+    "Welcome to Uncial" : {},
+    "Window" : {},
+    "Your changes will be lost if you don’t save them." : {},
+    "Your unsaved changes will be lost." : {},
+    "Zoom In" : {},
+    "Zoom Out" : {},
+    "none" : {},
+    "other files and pictures go next to the document." : {},
+    "other files and pictures go to the %@ folder next to the document, created as needed." : {},
+    "other files and pictures go to the first %@ folder found above the document, or to one created next to it." : {},
+    "the files pasted into the document could not all be moved next to “%@”: %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "the files pasted into the document could not all be moved next to “%1$@”: %2$@"
+          }
+        }
+      }
+    },
+    "the root of the disk" : {},
+    "your home folder" : {},
+    "“%@” is in a text encoding Uncial could not read without loss; saving would replace the characters it could not read." : {},
+    "“%@” is not a file on this Mac, so Uncial has nothing to open." : {},
+    "“%@” is not a text file Uncial can read." : {},
+    "“%@” would be in the folder for untitled documents, which is removed with them. Choose another folder." : {}
+  },
+  "version" : "1.0"
+}

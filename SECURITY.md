@@ -68,6 +68,26 @@ A document can name any picture on the disk, by an absolute path or with `..`, a
 
 Out of scope: someone who already runs code as you, another app on the Mac, and what a web site does once you chose to open it.
 
+## Claims and the tests that prove them
+
+Each claim names the tests that prove it (`Suite/test`, in `uncialTests` and `Packages/UncialCore/Tests`). `make test` runs them, and one more test checks that every name in this table is a test that exists.
+
+| Claim | How it is kept | Proved by |
+|---|---|---|
+| No script from a document runs in a window | Page JavaScript is off in the web view, and the renderer shows `<script>` as text | `WebViewTests/aDocumentsScriptNeverRuns`, `MarkdownRendererTests/filtersDangerousRawHTMLButKeepsSafeHTML` |
+| An exported page runs no script in any browser | The page carries a Content-Security-Policy with `script-src 'none'`, and every `<meta http-equiv>` is disarmed | `MarkdownRendererTests/exportPageKeepsTheDocumentsScriptOff` |
+| A fresh install opens a file with a remote image and sends no request | Remote content is off by default; the renderer disarms references to the web, and a content rule list blocks the loads | `RemoteContentWindowTests/aFreshInstallAsksNoServerUntilTheReaderClicksForThatDocument`, `WebViewTests/theRuleListHoldsWithoutTheRenderersPass`, `AppSettingsTests/remoteContentIsOffUntilTheReaderTurnsItOn` |
+| One click loads it, for that document only | The window's bar; the choice lives with the window and is stored nowhere | `RemoteContentWindowTests/aFreshInstallAsksNoServerUntilTheReaderClicksForThatDocument`, `WebViewTests/aRemoteImageIsAskedForOnlyOnceTheReaderAllowsIt` |
+| Only the folders you trust load without asking | A file is judged by where it really is, symbolic links followed | `RemoteContentWindowTests/aTrustedFolderLoadsWithoutAsking`, `TrustedFoldersTests/asksWhereAFileReallyIs` |
+| A Quick Look preview sends no request | The extension goes by the app's choice, off until made, and its page carries `default-src 'none'` | `SharedSettingsTests/previewsLoadFromTheWebOnlyWhenTheAppSaysSo`, `QuickLookPageTests/offlinePolicyKeepsThePageOffTheWeb` |
+| Live Preview fetches no picture either | The editor's loader goes by the same answer as the page | `ThemedTextViewInlineTests/leavesRemoteImagesAloneUnlessAllowed` |
+| Diagrams are drawn without the web | The hidden view that runs mermaid.js always carries the rule list | `DiagramWebRendererTests/stageLoadsNothingFromTheWeb` |
+| A document cannot send its window elsewhere | Only the app's own loads pass the navigation policy | `WebViewTests/documentNavigationIsCancelled` |
+| A link cannot start a program, and other files ask first | `LinkOpener` opens web and mail links, asks for the rest, and only shows programs in Finder | `LinkOpenerTests/asksBeforeOpeningAndNeverRunsPrograms`, `LinkOpenerTests/decidesWhatAClickDoes` |
+| A link shows where it goes before the click | The page and the editor report the link under the pointer; a look-alike host shows as `xn--…` | `WebViewTests/thePageReportsTheLinkUnderThePointer`, `ThemedTextViewInlineTests/thePointerOverALinkSaysWhereItLeads`, `LinkTargetTests/keepsWhatCouldDeceiveInItsEncodedForm` |
+| An export carries no picture from outside the document's folder unless you include it | Only the document's own pictures are embedded, and the print view reads no file a page names | `DocumentExporterTests/anHTMLExportCarriesAnOutsidePictureOnlyWithTheReadersWord`, `DocumentExporterTests/aPDFExportCarriesAnOutsidePictureOnlyWithTheReadersWord`, `ImageInlinerTests/leavesOutsidePicturesOutOfAPageThatLeavesTheApp`, `PDFExporterTests/thePrintViewReadsNoFileThePageNames` |
+| A remote picture cannot fill the memory | Images only, 20 MB and 30 seconds at most | `RemoteImageLoaderTests/stopsAtTheSizeCap`, `RemoteImageLoaderTests/refusesWhatIsNotAPicture` |
+
 ## Limits
 
 - **The app is not sandboxed.** It reads what you can read, so that a document's pictures work wherever the document lies. The promises are kept by how Uncial is built, and no sandbox contains a bug in it or in a library it bundles. The two Quick Look extensions are sandboxed and can read only the file they preview. Hardened Runtime is on for the app and both extensions.

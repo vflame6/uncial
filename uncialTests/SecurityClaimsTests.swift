@@ -2,9 +2,10 @@ import Foundation
 import Testing
 @testable import Uncial
 
-/// What the repository says about untrusted files, held to what it has: the README's table of claims
-/// names tests, and each of them is a test that exists; SECURITY.md lists the bundled libraries at the
-/// versions their notices record.
+/// What the repository says about untrusted files, held to what it has: SECURITY.md's table of claims
+/// names tests, and each of them is a test that exists; it lists the bundled libraries at the versions
+/// their notices record. (The table stood in the README until the owner moved the README's details
+/// out, 2026-12-11; it stays in the repository, where this test can read it, and not in the wiki.)
 @Suite struct SecurityClaimsTests {
     private var root: URL {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -32,12 +33,12 @@ import Testing
         }
     }
 
-    /// Every claim the README makes about a file from somewhere else says how it is kept and names at
+    /// Every claim SECURITY.md makes about a file from somewhere else says how it is kept and names at
     /// least one test as `Suite/test`, and every test it names is there: a suite of that name with a
     /// test function of that name. A claim without a test, or a test that was renamed away, fails here.
     @Test func everyClaimNamesTestsThatExist() throws {
-        let claims = rows(ofTableStarting: "| Claim |", in: try text("README.md"))
-        #expect(claims.count >= 10, "the README's table of claims is gone or short: \(claims.count) rows")
+        let claims = rows(ofTableStarting: "| Claim |", in: try text("SECURITY.md"))
+        #expect(claims.count >= 10, "SECURITY.md's table of claims is gone or short: \(claims.count) rows")
         let sources = try testSources()
         let reference = try NSRegularExpression(pattern: #"`([A-Za-z0-9_]+)/([A-Za-z0-9_]+)`"#)
         for claim in claims {

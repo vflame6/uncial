@@ -20,9 +20,8 @@ Created by Maksim Radaev/[@vflame6](https://github.com/vflame6)
 
 ---
 
-**Uncial treats every Markdown file as untrusted.** Native Mac editor with live preview and Quick Look, no scripts, no silent network.
 
-`Uncial` renders Markdown files and edits them in place. It supports GitHub-flavored Markdown with math and diagrams, previews files in Finder with Quick Look, and never runs a script from the document.
+`Uncial` renders Markdown files and edits them in place. It supports GitHub-flavored Markdown with math and diagrams, previews files in Finder with Quick Look, and security options to prevent load external resources from the document.
 
 ![Uncial Demo](static/uncial_demo.png)
 
@@ -54,8 +53,7 @@ Homebrew:
 
 ```sh
 brew tap vflame6/uncial https://github.com/vflame6/uncial
-brew trust vflame6/uncial
-brew install --cask uncial
+brew install --cask vflame6/uncial/uncial
 ```
 
 From source, with Xcode 26:

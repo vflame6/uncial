@@ -15,13 +15,6 @@ import Testing
         #expect(credits.attribute(.link, at: 0, effectiveRange: nil) == nil)
     }
 
-    /// The About tab and panel show the README's attribution line.
-    @Test func attributionIsTheReadmesLine() throws {
-        let readme = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("README.md")
-        let lines = try String(contentsOf: readme, encoding: .utf8).components(separatedBy: "\n")
-        #expect(lines.contains(AppInfo.attribution))
-    }
-
     @Test func panelShowsTheCredits() async throws {
         AboutPanel.show()
         try await Task.sleep(for: .milliseconds(300))

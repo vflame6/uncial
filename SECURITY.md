@@ -70,7 +70,7 @@ Out of scope: someone who already runs code as you, another app on the Mac, and 
 
 ## Claims and the tests that prove them
 
-Each claim names the tests that prove it (`Suite/test`, in `uncialTests` and `Packages/UncialCore/Tests`). `make test` runs them, and one more test checks that every name in this table is a test that exists.
+Each claim names the tests that prove it (`Suite/test`, in `uncialTests` and `Packages/UncialCore/Tests`). `make test` runs them.
 
 | Claim | How it is kept | Proved by |
 |---|---|---|

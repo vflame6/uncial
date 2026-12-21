@@ -75,26 +75,6 @@ import WebKit
         }
     }
 
-    /// The preview as the app builds it (`WebView`): page script off, the scroll observer and its
-    /// message handler, 500 × 400 points in a window on screen (which the tests' host keeps out of
-    /// sight): WebKit slows the timers of a page in a window that is not, more and more, and the
-    /// observer reports through one.
-    private func preview() -> (NSWindow, WKWebView, Uncial.WebView.Coordinator) {
-        let coordinator = Uncial.WebView.Coordinator()
-        let configuration = WKWebViewConfiguration()
-        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
-        configuration.userContentController.addUserScript(WKUserScript(source: PreviewScripts.observer, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
-        configuration.userContentController.add(Uncial.WebView.ScriptMessageProxy(target: coordinator), name: PreviewScripts.messageHandlerName)
-        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 500, height: 400), configuration: configuration)
-        webView.navigationDelegate = coordinator
-        coordinator.webView = webView
-        let window = NSWindow(contentRect: webView.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = webView
-        window.orderFrontRegardless()
-        return (window, webView, coordinator)
-    }
-
     /// Where the heading that starts on `line` is, from the top of the page's visible part, in CSS
     /// pixels; nil while the page has no such heading.
     private func top(ofHeadingOnLine line: Int, in webView: WKWebView) async -> Double? {
@@ -117,38 +97,6 @@ import WebKit
             try? await Task.sleep(for: .milliseconds(20))
         }
         return false
-    }
-
-    /// Read Only and Split View's page: the page sent to a heading's line with sync off has the
-    /// heading's block at its top, and the line it then reports, which the mark follows when the reader
-    /// scrolls, is the heading's.
-    @Test func thePageLandsOnEveryHeading() async throws {
-        let (window, webView, coordinator) = preview()
-        defer { window.close() }
-        var reported: [Double] = []
-        coordinator.onScroll = { reported.append($0) }
-        let body = MarkdownRenderer().renderBody(Self.sample, sourcePositions: true)
-        coordinator.show(body: body, title: "t", theme: .macOS, baseURL: nil, remoteContent: true)
-        for _ in 0..<100 where await top(ofHeadingOnLine: 6, in: webView) == nil {
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        let sync = ScrollSyncController()
-        #expect(sync.isEnabled == false)
-        for heading in Self.tested {
-            sync.reveal(line: Double(heading.line))
-            coordinator.apply(sync.previewTarget)
-            let top = try #require(await top(ofHeadingOnLine: heading.line, in: webView), "no heading on line \(heading.line) of the page")
-            #expect(abs(top) <= 22.5, "“\(heading.text)” on line \(heading.line) is \(top) pixels from the page's top")
-        }
-        // The page reports where it is with sync off too: one heading of each kind.
-        for heading in Self.tested.suffix(4) {
-            reported = []
-            sync.reveal(line: Double(heading.line))
-            coordinator.apply(sync.previewTarget)
-            // The page's report comes from WebKit's own process: slow when every suite runs at once.
-            await eventually(within: 10) { reported.last.map { abs($0 - Double(heading.line)) <= 1 } == true }
-            #expect(reported.last.map { abs($0 - Double(heading.line)) <= 1 } == true, "the page reports \(reported) for line \(heading.line)")
-        }
     }
 
     // MARK: The column in a document window

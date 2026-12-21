@@ -196,6 +196,8 @@ public enum Stylesheet {
     li:has(> input[type=checkbox]) { list-style: none; margin-left: -1.5em; }
     li > input[type=checkbox] { margin: 0 .4em .25em 0; vertical-align: middle; }
     table { border-spacing: 0; border-collapse: collapse; display: block; width: max-content; max-width: 100%; overflow: auto; }
+    table::-webkit-scrollbar { height: 8px; }
+    table::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--fg) 30%, transparent); border-radius: 4px; }
     th, td { padding: 6px 13px; border: 1px solid var(--border); }
     th { font-weight: 600; }
     tr { background: var(--bg); border-top: 1px solid var(--border-muted); }

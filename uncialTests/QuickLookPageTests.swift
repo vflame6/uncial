@@ -50,6 +50,25 @@ import WebKit
         #expect(listener.connections > 0)
     }
 
+    /// A table too wide for the page scrolls in a box of its own, and shows that it does: its scroll bar
+    /// stands under it and has its room there, where a table that fits has none. (The system's bars
+    /// show only while something scrolls: a preview gave no sign that the columns cut off could be
+    /// reached, and a wheel that turns only up and down had no way to them.)
+    @Test func aTableTooWideForThePageShowsItsScrollBar() async throws {
+        let columns = 1...14
+        let wide = "| " + columns.map { "Column\($0)Heading" }.joined(separator: " | ") + " |\n|" + String(repeating: "---|", count: columns.count)
+            + "\n| " + columns.map { "unbreakable_value_\($0)" }.joined(separator: " | ") + " |"
+        let html = MarkdownRenderer().renderDocument(wide + "\n\n| a | b |\n|---|---|\n| 1 | 2 |\n", title: "t", theme: .macOS)
+        let measures = try await withWebPage(html) { webView in
+            try await webView.evaluateJavaScript("""
+            (() => { const [wide, narrow] = document.querySelectorAll('table');
+              return [wide.scrollWidth - wide.clientWidth, wide.offsetHeight - wide.clientHeight, narrow.offsetHeight - narrow.clientHeight]; })()
+            """) as? [Double]
+        }
+        let found = try #require(measures)
+        #expect(found.count == 3 && found[0] > 0 && found[1] == PageTypography.tableScrollbar && found[2] == 0, "\(found)")
+    }
+
     /// The page follows the app's Light or Dark setting whatever the appearance of the view showing it
     /// (Quick Look's window), in every theme: the macOS theme's system colors through `color-scheme`,
     /// the others' dark values and the diagram's dark drawing through the fixed sheet. System follows the view.

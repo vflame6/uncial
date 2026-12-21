@@ -317,7 +317,7 @@ final class ThemedTextView: NSTextView {
                 reveal = reading.blocks.revealedRange(for: selectedRange(), in: reading.text)
                 found = inlineStyle.apply(reading.tokens, facts: reading.facts, to: target, images: { self.image(for: $0) },
                                                         loadedImages: { self.loadedImage(for: $0) }, diagrams: { self.image(forDiagram: $0) },
-                                                        tables: { self.image(forTable: $0, width: $1) },
+                                                        tables: { self.image(forTable: $0, width: $1) }, scrollsSideways: { self.wideTables.contains($0) },
                                                         math: { self.picture(forMath: $0, display: $1) }, revealed: reveal, textWidth: textWidth)
                 foundMarkers = MarkerIndex(tokens: reading.tokens, resolvedImages: found.images, resolvedDiagrams: found.diagrams,
                                            resolvedMath: found.math, calloutBlocks: reading.wholes, alsoHidden: found.hidden)
@@ -718,6 +718,7 @@ final class ThemedTextView: NSTextView {
             textStorage.setAttributes(style.baseAttributes, range: range)
             let part = inline.apply(tokens, facts: reading.facts, to: textStorage, images: { self.image(for: $0) }, loadedImages: { self.loadedImage(for: $0) },
                                     diagrams: { self.image(forDiagram: $0) }, tables: { self.image(forTable: $0, width: $1) },
+                                    scrollsSideways: { self.wideTables.contains($0) },
                                     math: { self.picture(forMath: $0, display: $1) }, revealed: next, textWidth: textWidth, range: range)
             CodeSyntaxStyle.apply(tokens, to: textStorage, style: style, foreground: codeForeground)
             Self.markGlyphs(of: MarkerIndex(tokens: tokens, resolvedImages: part.images, resolvedDiagrams: part.diagrams, resolvedMath: part.math, alsoHidden: part.hidden),
@@ -890,6 +891,10 @@ final class ThemedTextView: NSTextView {
     /// The last picture drawn of each diagram, shown while one for a new width is on its way.
     private var latestDiagrams: [DiagramLook: NSImage] = [:]
 
+    /// The tables' pictures that came wider than the room they were drawn for: a table too wide for
+    /// it, drawn whole (`DiagramWebRenderer.tableImage`), which scrolls sideways in that room.
+    private let wideTables = NSHashTable<NSImage>.weakObjects()
+
     /// A diagram's picture in the current look, once `diagramRenderer` has drawn it; the first call
     /// starts the drawing and re-renders the text when it lands (one pass however many land
     /// together). Meanwhile, and during a live resize, the picture drawn for another width stands
@@ -919,7 +924,12 @@ final class ThemedTextView: NSTextView {
                 self.pendingDiagrams.remove(request)
                 self.diagramCache = self.diagramCache.filter { DiagramLook($0.key) != look }
                 self.diagramCache[request] = .some(image)
-                if let image { self.latestDiagrams[look] = image }
+                if let image {
+                    if request.kind == .table, image.size.width > request.width + 0.5 { self.wideTables.add(image) }
+                    // A table drawn anew, for another width, stays where the last picture of it was scrolled to.
+                    if let last = self.latestDiagrams[look] { (self.layoutManager as? InlineLayoutManager)?.keepOffset(of: last, for: image) }
+                    self.latestDiagrams[look] = image
+                }
                 if image != nil, self.presentation == .inline {
                     self.scheduleRehighlight()
                 }
@@ -1092,6 +1102,81 @@ final class ThemedTextView: NSTextView {
         guard shouldChangeText(in: middle, replacementString: replacement) else { return }
         textStorage.replaceCharacters(in: middle, with: replacement)
         didChangeText()
+    }
+
+    // MARK: A wide table scrolls sideways
+
+    /// What the wheel gesture under way is doing: nothing here (it is the document's), held back while
+    /// the fingers rest over a wide table, or scrolling that table's picture, which shows in `window`.
+    private enum WheelGesture {
+        case document
+        case held
+        case table(MathPicture, window: NSRect)
+    }
+
+    private var wheelGesture = WheelGesture.document
+    /// How far one step of a wheel without fine deltas scrolls a table sideways.
+    private static let wheelStep: CGFloat = 16
+
+    /// An override of `scrollWheel` alone would take the scroll view's own tracking of gestures from
+    /// the whole editor; all but a table's sideways gestures still go to it.
+    override class var isCompatibleWithResponsiveScrolling: Bool { true }
+
+    /// A sideways gesture over a table too wide for the column scrolls that table, as it scrolls in
+    /// its box on the page; any other is the document's.
+    override func scrollWheel(with event: NSEvent) {
+        if scrollsTable(with: event) { return }
+        super.scrollWheel(with: event)
+    }
+
+    /// The picture scrolled sideways under `point` (view coordinates) and the part of the view it
+    /// shows in: a table too wide for the column, in Live Preview.
+    func sidewaysPicture(at point: NSPoint) -> (picture: MathPicture, window: NSRect)? {
+        guard presentation == .inline, let layoutManager = layoutManager as? InlineLayoutManager, let textContainer else { return nil }
+        let origin = textContainerOrigin
+        guard let found = layoutManager.sidewaysPicture(at: NSPoint(x: point.x - origin.x, y: point.y - origin.y), in: textContainer) else { return nil }
+        return (found.picture, found.window.offsetBy(dx: origin.x, dy: origin.y))
+    }
+
+    /// Whether `event` belongs to a wide table under the pointer, which it then scrolls sideways. A
+    /// gesture is the table's from its start to the end of its momentum when it starts sideways over
+    /// one, and the document's otherwise, whichever way it turns later; a wheel's every event stands
+    /// alone (with Shift held, an up-and-down wheel turns sideways).
+    func scrollsTable(with event: NSEvent) -> Bool {
+        let point = convert(event.locationInWindow, from: nil)
+        let isSideways = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
+        if event.phase.isEmpty, event.momentumPhase.isEmpty {
+            guard isSideways, let table = sidewaysPicture(at: point) else { return false }
+            scroll(table.picture, by: -event.scrollingDeltaX * (event.hasPreciseScrollingDeltas ? 1 : Self.wheelStep), in: table.window)
+            return true
+        }
+        if event.phase.contains(.mayBegin) {
+            // Fingers at rest, and no telling yet which way they go: over a wide table the scroll view
+            // is not told, or it would track the whole gesture itself.
+            wheelGesture = sidewaysPicture(at: point) == nil ? .document : .held
+        } else if event.phase.contains(.began) {
+            if isSideways, let table = sidewaysPicture(at: point) {
+                wheelGesture = .table(table.picture, window: table.window)
+            } else {
+                wheelGesture = .document
+            }
+        }
+        switch wheelGesture {
+        case .document:
+            return false
+        case .held:
+            if event.phase.contains(.ended) || event.phase.contains(.cancelled) { wheelGesture = .document }
+            return true
+        case .table(let picture, let window):
+            scroll(picture, by: -event.scrollingDeltaX, in: window)
+            if event.momentumPhase.contains(.ended) || event.momentumPhase.contains(.cancelled) { wheelGesture = .document }
+            return true
+        }
+    }
+
+    private func scroll(_ picture: MathPicture, by delta: CGFloat, in window: NSRect) {
+        guard let layoutManager = layoutManager as? InlineLayoutManager, layoutManager.scroll(picture, by: delta) else { return }
+        setNeedsDisplay(window)
     }
 
     /// Opens what a link in Live Preview leads to; tests put their own in its place.

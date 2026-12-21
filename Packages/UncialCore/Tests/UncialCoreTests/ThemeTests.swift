@@ -168,6 +168,8 @@ import Testing
         #expect(css.contains("ul, ol { padding-left: 2em; }") && PageTypography.listIndent == 2)
         #expect(css.contains("li + li { margin-top: .25em; }") && PageTypography.listItemGap == 0.25)
         #expect(css.contains("th, td { padding: \(Int(PageTypography.cellPaddingVertical))px \(Int(PageTypography.cellPaddingHorizontal))px;"))
+        #expect(css.contains("table::-webkit-scrollbar { height: \(Int(PageTypography.tableScrollbar))px; }"))
+        #expect(css.contains("table::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--fg) \(Int(PageTypography.tableScrollbarOpacity * 100))%, transparent);"))
         #expect(css.contains("hr { height: .25em; padding: 0; margin: \(Int(PageTypography.ruleMargin))px 0;"))
         #expect(css.contains("html.line-numbers .markdown-body { position: relative; padding-left: 4.5em; }") && PageTypography.lineNumberGutter == 4.5)
         #expect(css.contains("position: absolute; left: 0; width: 3.5em; text-align: right;") && PageTypography.lineNumberWidth == 3.5)

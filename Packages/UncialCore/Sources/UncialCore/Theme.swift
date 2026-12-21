@@ -231,6 +231,10 @@ public struct PageTypography: Equatable, Sendable {
     public static let headingDividerPadding = 0.3
     public static let lineNumberGutter = 4.5
     public static let lineNumberWidth = 3.5
+    /// The height of the scroll bar under a table too wide for the page, which scrolls in a box of its
+    /// own; the bar's thumb is the text's color at `tableScrollbarOpacity`.
+    public static let tableScrollbar = 8.0
+    public static let tableScrollbarOpacity = 0.3
     /// The footnotes at the page's end: the room above them, the room between their rule and the
     /// first one (the section's padding and the 16 px above a list item's paragraph), their size
     /// against the body's, and a reference's against the text it stands in.

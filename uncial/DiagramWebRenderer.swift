@@ -260,6 +260,12 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
     /// wraps its cells as it does on the page. The stage is zoomed like the page (`pageZoom`), and the
     /// picture covers the table's box. Front matter is drawn the same way: the picture is the page's
     /// folded block (`details.front-matter`), as wide as the stage.
+    ///
+    /// A table that is still too wide with its cells wrapped scrolls in that box on the page. A picture
+    /// of the box would be the part that shows, and the rest out of reach: such a table is drawn whole
+    /// instead, laid out as in the box, with the room of the box's scroll bar at its foot
+    /// (`PageTypography.tableScrollbar`), so the picture comes wider than `request.width` and Live
+    /// Preview scrolls it sideways (`MathPicture.Sideways`). No wider than `widestTable`, though.
     private func tableImage(for request: DiagramRequest) async -> NSImage? {
         let source = request.source
         let html = await Task.detached(priority: .userInitiated) { MarkdownRenderer().renderBody(source) }.value
@@ -278,11 +284,20 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
             await new Promise(resolve => setTimeout(resolve, 30));
             const table = stage.querySelector("details.front-matter") || stage.querySelector("table");
             if (!table) { return null; }
+            let foot = 0;
+            if (table.tagName === "TABLE" && table.scrollWidth > table.clientWidth) {
+                // What the box scrolls is the table at the least width its cells wrap to.
+                table.style.width = "min-content";
+                table.style.maxWidth = (limit / zoom) + "px";
+                table.style.overflow = "hidden";
+                foot = bar;
+            }
             const box = table.getBoundingClientRect();
-            return [box.left + window.scrollX, box.top + window.scrollY, box.width, box.height];
+            return [box.left + window.scrollX, box.top + window.scrollY, box.width, box.height + foot];
             """
             let width = max(40, min(request.width, 4000)).rounded(.down)
-            let arguments: [String: Any] = ["html": html, "width": Double(width), "zoom": Double(request.scale)]
+            let arguments: [String: Any] = ["html": html, "width": Double(width), "zoom": Double(request.scale), "limit": Double(Self.widestTable),
+                                            "bar": PageTypography.tableScrollbar * Double(request.scale)]
             guard let box = try? await self.withTimeout({ try await webView.callAsyncJavaScript(measure, arguments: arguments, in: nil, contentWorld: .page) }) as? [Double],
                   box.count == 4, box[2] > 0, box[3] > 0 else {
                 _ = try? await self.withTimeout { try await webView.callAsyncJavaScript(Self.clearStage, arguments: [:], in: nil, contentWorld: .page) }
@@ -292,6 +307,10 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
             return await self.snapshot(of: rect, pixelsPerPoint: 2, pointSize: rect.size, in: webView)
         }
     }
+
+    /// The widest picture of a table, in points: a wider table is cut there. The bitmap has twice as
+    /// many pixels each way and stays in memory while the table shows.
+    static let widestTable: CGFloat = 6000
 
     /// Empties the stage and takes back what a table's picture set on it.
     private static let clearStage = "const stage = document.getElementById('stage'); stage.innerHTML = ''; stage.style.zoom = ''; stage.style.textAlign = '';"

@@ -350,24 +350,35 @@ final class MathPicture: NSObject {
         let left: CGFloat
     }
 
+    /// How a picture wider than the room it has is seen: at its own size through a window `visible`
+    /// wide, the rest reached by scrolling it sideways (a table too wide for the column, which the
+    /// page scrolls in a box of its own). Its lowest `bar` points are empty: the room of the scroll
+    /// bar, which the page's box has under its table and `InlineLayoutManager` draws there.
+    struct Sideways: Equatable {
+        let visible: CGFloat
+        let bar: CGFloat
+    }
+
     let image: NSImage
     let size: NSSize
     let baseline: CGFloat
     let isText: Bool
     let box: Box?
+    let sideways: Sideways?
 
-    init(image: NSImage, size: NSSize, baseline: CGFloat, isText: Bool = false, box: Box? = nil) {
+    init(image: NSImage, size: NSSize, baseline: CGFloat, isText: Bool = false, box: Box? = nil, sideways: Sideways? = nil) {
         self.image = image
         self.size = size
         self.baseline = baseline
         self.isText = isText
         self.box = box
+        self.sideways = sideways
     }
 
     /// How far the picture's subject reaches above the baseline and under it, and how wide it is.
     var above: CGFloat { box?.above ?? baseline }
     var below: CGFloat { box?.below ?? size.height - baseline }
-    var advance: CGFloat { box?.width ?? size.width }
+    var advance: CGFloat { sideways?.visible ?? box?.width ?? size.width }
 
     /// A picture that stands on the baseline.
     convenience init(image: NSImage, size: NSSize) {
@@ -380,6 +391,7 @@ final class MathPicture: NSObject {
     override func isEqual(_ object: Any?) -> Bool {
         guard let other = object as? MathPicture else { return false }
         return image === other.image && size == other.size && baseline == other.baseline && isText == other.isText && box == other.box
+            && sideways == other.sideways
     }
 
     override var hash: Int {
@@ -391,9 +403,15 @@ final class MathPicture: NSObject {
         return hasher.finalize()
     }
 
+    /// Seen through a window `width` wide and scrolled sideways, at its own size, with `bar` points
+    /// at its foot for the scroll bar.
+    func seen(through width: CGFloat, bar: CGFloat) -> MathPicture {
+        MathPicture(image: image, size: size, baseline: baseline, isText: isText, box: box, sideways: Sideways(visible: width, bar: bar))
+    }
+
     /// Scaled down, never up, to fit `width`.
     func fitted(to width: CGFloat) -> MathPicture {
-        guard !isText, size.width > width, size.width > 0 else { return self }
+        guard !isText, sideways == nil, size.width > width, size.width > 0 else { return self }
         let scale = width / size.width
         let fitted = NSSize(width: floor(size.width * scale), height: floor(size.height * scale))
         return MathPicture(image: image, size: fitted, baseline: standsOnBaseline ? fitted.height : (baseline * scale).rounded(),
@@ -473,12 +491,14 @@ struct InlineStyle {
     /// The pictures a pass asks for. `images` loads an image token's destination, `diagrams` a mermaid
     /// fence's picture, `tables` a table's (its Markdown, the room it has) and `math` a formula's (TeX,
     /// display); nil keeps any of them as source. Nothing inside the revealed lines is asked for, but
-    /// an image there gets the picture `loadedImages` has, which must fetch nothing.
+    /// an image there gets the picture `loadedImages` has, which must fetch nothing. `scrollsSideways`
+    /// says of a table's picture whether it was drawn wider than its room, to be scrolled sideways.
     fileprivate struct Pictures {
         var images: (String) -> NSImage?
         var loadedImages: (String) -> NSImage?
         var diagrams: (String) -> NSImage?
         var tables: (String, CGFloat) -> NSImage?
+        var scrollsSideways: (NSImage) -> Bool
         var math: (String, Bool) -> MathPicture?
     }
 
@@ -577,8 +597,10 @@ struct InlineStyle {
     /// has) and `math` a formula's (TeX, display); nil keeps any of them as source, and nothing inside
     /// `revealed` is asked for: a destination or a formula being typed is not fetched or drawn letter
     /// by letter. An image there gets the picture `loadedImages` has for its destination, which must
-    /// fetch nothing. `textWidth` is the room for text, which bounds the pictures. Returns what got a
-    /// picture and what else is hidden.
+    /// fetch nothing. `textWidth` is the room for text, which bounds the pictures: one wider is scaled
+    /// down, but a table's that `scrollsSideways` (drawn whole, wider than its room, because the page
+    /// scrolls that table in a box of its own) is seen through the room at its own size. Returns what
+    /// got a picture and what else is hidden.
     ///
     /// With `range`, only that part of the text is styled, from the tokens that start in it: whole
     /// lines carrying the base attributes, that hold every block (fenced code, callout, table) they
@@ -588,15 +610,19 @@ struct InlineStyle {
     func apply(_ tokens: [MarkdownHighlighter.Token], facts given: Facts? = nil, to storage: NSTextStorage,
                images: (String) -> NSImage? = { _ in nil }, loadedImages: (String) -> NSImage? = { _ in nil },
                diagrams: (String) -> NSImage? = { _ in nil }, tables: (String, CGFloat) -> NSImage? = { _, _ in nil },
+               scrollsSideways: (NSImage) -> Bool = { _ in false },
                math: (String, Bool) -> MathPicture? = { _, _ in nil }, revealed: NSRange = NSRange(location: 0, length: 0),
                textWidth: CGFloat = .greatestFiniteMagnitude, range: NSRange? = nil) -> Resolved {
         withoutActuallyEscaping(images) { images in
             withoutActuallyEscaping(loadedImages) { loadedImages in
                 withoutActuallyEscaping(diagrams) { diagrams in
                     withoutActuallyEscaping(tables) { tables in
-                        withoutActuallyEscaping(math) { math in
-                            let pictures = Pictures(images: images, loadedImages: loadedImages, diagrams: diagrams, tables: tables, math: math)
-                            return apply(tokens, facts: given, to: storage, pictures: pictures, revealed: revealed, textWidth: textWidth, range: range)
+                        withoutActuallyEscaping(scrollsSideways) { scrollsSideways in
+                            withoutActuallyEscaping(math) { math in
+                                let pictures = Pictures(images: images, loadedImages: loadedImages, diagrams: diagrams, tables: tables,
+                                                        scrollsSideways: scrollsSideways, math: math)
+                                return apply(tokens, facts: given, to: storage, pictures: pictures, revealed: revealed, textWidth: textWidth, range: range)
+                            }
                         }
                     }
                 }
@@ -1955,7 +1981,13 @@ struct InlineStyle {
             let number = numbersLines && !first.isFrontMatter ? LineNumber(facts.line(at: start) + 1) : nil
             setPictureLines(NSRange(location: start, length: NSMaxRange(text.paragraphRange(for: NSRange(location: anchor, length: 0))) - start),
                             anchor: anchor, alignment: .left, number: number, in: storage)
-            storage.addAttribute(.mathPicture, value: MathPicture(image: image, size: image.size).fitted(to: available), range: NSRange(location: anchor, length: 1))
+            // A table too wide for its room is drawn whole and scrolls sideways in that room, as in its
+            // box on the page; any other picture wider than the room (one drawn for another width,
+            // standing in during a resize) is scaled to it.
+            let whole = MathPicture(image: image, size: image.size)
+            let scrolls = image.size.width > available + 0.5 && pictures.scrollsSideways(image)
+            let picture = scrolls ? whole.seen(through: available, bar: CGFloat(PageTypography.tableScrollbar) * scale) : whole.fitted(to: available)
+            storage.addAttribute(.mathPicture, value: picture, range: NSRange(location: anchor, length: 1))
             resolved.tables.insert(start)
             // All of the block hides but the character the picture rides on, whatever hid it before
             // (the front matter's lines are hidden while its picture is on its way).

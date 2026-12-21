@@ -587,6 +587,69 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
         #expect(inline.textStorage!.attribute(.mathPicture, at: 27, effectiveRange: nil) == nil)
     }
 
+    /// A wheel event at `point` of `view`, its phase and deltas as Quartz has them (began 1, changed 2,
+    /// ended 4, fingers at rest 128; nil for a wheel that clicks). An event made this way has no window
+    /// and carries screen coordinates, which the view reads as its window's.
+    private func wheel(at point: NSPoint, of view: NSView, dx: Int32, dy: Int32, phase: Int64?) throws -> NSEvent {
+        let inWindow = view.convert(point, to: nil)
+        let quartz = try #require(CGEvent(scrollWheelEvent2Source: nil, units: phase == nil ? .line : .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
+        quartz.location = CGPoint(x: inWindow.x, y: NSScreen.screens[0].frame.height - inWindow.y)
+        if let phase {
+            quartz.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            quartz.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+        }
+        return try #require(NSEvent(cgEvent: quartz))
+    }
+
+    /// A table too wide for the column is seen through the column's width at its own size and scrolls
+    /// sideways under the pointer, as it does in its box on the page, no further than its ends. A
+    /// gesture that starts up or down is the document's, whichever way it turns, and so is one that
+    /// starts elsewhere. (The table's picture ended at the column's edge, and nothing moved it.)
+    @Test func aTableTooWideForTheColumnScrollsSideways() async throws {
+        var drawn: NSImage?
+        // "intro\n\n" 0–6, "| a | b |\n" 7–16, "|---|---|\n" 17–26, "| 1 | 2 |\n" 27–36, "\n" 37, "end" 38–40.
+        let editor = EditorWindow("intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nend", width: 600, height: 400) { view in
+            view.diagramRenderer = { request, completion in
+                // As the stage draws a table too wide for its room: whole, here 500 points wider.
+                let image = NSImage.filled(with: .blue, size: NSSize(width: request.width + 500, height: 80))
+                drawn = image
+                completion(image)
+            }
+        }
+        defer { editor.close() }
+        let view = editor.textView
+        await eventually { view.resolvedTables == [7] }
+        let image = try #require(drawn)
+        let room = image.size.width - 500
+        let picture = try #require(view.textStorage?.attribute(.mathPicture, at: 27, effectiveRange: nil) as? MathPicture)
+        #expect(picture.size == image.size && picture.advance == room && picture.sideways?.visible == room)
+        let layout = try #require(view.layoutManager as? InlineLayoutManager)
+        layout.ensureLayout(for: view.textContainer!)
+        let anchor = layout.glyphIndexForCharacter(at: 27)
+        let fragment = layout.lineFragmentRect(forGlyphAt: anchor, effectiveRange: nil)
+        let over = NSPoint(x: view.textContainerOrigin.x + fragment.minX + layout.location(forGlyphAt: anchor).x + 40, y: view.textContainerOrigin.y + fragment.midY)
+        #expect(view.sidewaysPicture(at: over)?.window.width == room)
+        // Fingers at rest over the table, then to the left.
+        #expect(try view.scrollsTable(with: wheel(at: over, of: view, dx: 0, dy: 0, phase: 128)))
+        #expect(try view.scrollsTable(with: wheel(at: over, of: view, dx: -10, dy: 2, phase: 1)))
+        #expect(try view.scrollsTable(with: wheel(at: over, of: view, dx: -200, dy: 0, phase: 2)))
+        #expect(layout.offset(of: image) == 210)
+        #expect(try view.scrollsTable(with: wheel(at: over, of: view, dx: -1000, dy: 0, phase: 2)))
+        #expect(layout.offset(of: image) == 500)
+        #expect(try view.scrollsTable(with: wheel(at: over, of: view, dx: 0, dy: 0, phase: 4)))
+        // Down, and then sideways after all: the document's gesture.
+        #expect(try !view.scrollsTable(with: wheel(at: over, of: view, dx: 3, dy: -40, phase: 1)))
+        #expect(try !view.scrollsTable(with: wheel(at: over, of: view, dx: 300, dy: 0, phase: 2)))
+        // Sideways over a paragraph.
+        let elsewhere = NSPoint(x: over.x, y: view.textContainerOrigin.y + layout.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil).midY)
+        #expect(try !view.scrollsTable(with: wheel(at: elsewhere, of: view, dx: -50, dy: 0, phase: 1)))
+        #expect(layout.offset(of: image) == 500)
+        // A wheel that clicks, turned sideways (Shift), goes back by steps.
+        #expect(try view.scrollsTable(with: wheel(at: over, of: view, dx: 2, dy: 0, phase: nil)))
+        #expect(layout.offset(of: image) < 500 && layout.offset(of: image) > 0)
+        #expect(try !view.scrollsTable(with: wheel(at: over, of: view, dx: 0, dy: 2, phase: nil)))
+    }
+
     /// A click on a rendered link follows it, as on the page, and leaves the caret where it is; a link
     /// into the document finds its heading, or its footnote.
     @Test func clickingALinkFollowsIt() {

@@ -2,6 +2,15 @@
 
 What changed for the people who use Uncial, newest first. `make release x.y.z` puts the section named after the version in front of the release's notes on GitHub, and refuses to release while notes still stand under Unreleased.
 
+## 1.3.1
+
+### Wide tables can be read to their end
+
+A table too wide for the page scrolls sideways in a box of its own, but nothing said so, and in Live Preview nothing could: the table ended at the column's edge.
+
+- On the page and in Quick Look such a table shows a scroll bar under it; so does an exported HTML file in Safari and Chrome.
+- In Live Preview it scrolls under a two-finger swipe to the side, or the wheel with Shift held, with the same bar under it.
+
 ## 1.3.0
 
 ### Remote content is off until you say so

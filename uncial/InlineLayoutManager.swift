@@ -488,6 +488,84 @@ final class InlineLayoutManager: NSLayoutManager {
 
     // MARK: - With the text
 
+    /// How far each picture seen through a window (`MathPicture.Sideways`: a table too wide for the
+    /// column) is scrolled sideways, by its bitmap: a pass makes the picture anew, the bitmap stays for
+    /// as long as the table and its room do.
+    private let pictureOffsets = NSMapTable<NSImage, NSNumber>.weakToStrongObjects()
+
+    /// How far `image`, the bitmap of a picture seen through a window, is scrolled sideways.
+    func offset(of image: NSImage) -> CGFloat {
+        CGFloat(pictureOffsets.object(forKey: image)?.doubleValue ?? 0)
+    }
+
+    /// Scrolls `picture` sideways by `delta`, no further than its ends; whether that moved it.
+    @discardableResult
+    func scroll(_ picture: MathPicture, by delta: CGFloat) -> Bool {
+        guard let sideways = picture.sideways else { return false }
+        let reach = max(0, picture.size.width - sideways.visible)
+        let now = min(offset(of: picture.image), reach)
+        let next = min(max(now + delta, 0), reach)
+        guard next != now else { return false }
+        pictureOffsets.setObject(NSNumber(value: Double(next)), forKey: picture.image)
+        return true
+    }
+
+    /// Leaves `image` where `old` was scrolled to: the same table, drawn anew for another width.
+    func keepOffset(of old: NSImage, for image: NSImage) {
+        guard old !== image, let offset = pictureOffsets.object(forKey: old) else { return }
+        pictureOffsets.setObject(offset, forKey: image)
+    }
+
+    /// Where the picture on the anchor glyph `glyph` is drawn, in the container's coordinates, at its
+    /// whole size: its baseline on the text's.
+    private func rect(of picture: MathPicture, atGlyph glyph: Int) -> NSRect {
+        let fragment = lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let position = location(forGlyphAt: glyph)
+        return NSRect(x: fragment.minX + position.x - (picture.box?.left ?? 0), y: fragment.minY + position.y - picture.baseline,
+                      width: picture.size.width, height: picture.size.height)
+    }
+
+    /// The picture scrolled sideways whose window holds `point` (the container's coordinates), and
+    /// that window; nil where there is none.
+    func sidewaysPicture(at point: NSPoint, in container: NSTextContainer) -> (picture: MathPicture, window: NSRect)? {
+        guard let storage = textStorage, storage.length > 0, numberOfGlyphs > 0 else { return nil }
+        let nearest = glyphIndex(for: point, in: container)
+        guard nearest < numberOfGlyphs else { return nil }
+        var glyphs = NSRange()
+        _ = lineFragmentRect(forGlyphAt: nearest, effectiveRange: &glyphs)
+        var found: (picture: MathPicture, window: NSRect)?
+        storage.enumerateAttribute(.mathPicture, in: characterRange(forGlyphRange: glyphs, actualGlyphRange: nil), options: []) { value, range, stop in
+            guard let picture = value as? MathPicture, let sideways = picture.sideways else { return }
+            let anchor = glyphIndexForCharacter(at: range.location)
+            guard propertyForGlyph(at: anchor) == .controlCharacter else { return }
+            var window = rect(of: picture, atGlyph: anchor)
+            window.size.width = sideways.visible
+            if window.contains(point) {
+                found = (picture, window)
+                stop.pointee = true
+            }
+        }
+        return found
+    }
+
+    /// A picture seen through a window: the part of it the window shows, and in the room at its foot
+    /// the scroll bar's thumb, as long against the window as the window is against the picture, in
+    /// the text's color at the opacity the page's bar has.
+    private func draw(_ picture: MathPicture, seenThrough sideways: MathPicture.Sideways, at target: NSRect) {
+        let window = NSRect(x: target.minX, y: target.minY, width: sideways.visible, height: target.height)
+        let reach = max(0, target.width - window.width)
+        let offset = min(offset(of: picture.image), reach)
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: window).addClip()
+        picture.image.draw(in: target.offsetBy(dx: -offset, dy: 0), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        NSGraphicsContext.restoreGraphicsState()
+        guard sideways.bar > 0, reach > 0 else { return }
+        let thumb = NSRect(x: window.minX + offset / target.width * window.width, y: window.maxY - sideways.bar,
+                           width: window.width / target.width * window.width, height: sideways.bar)
+        style.foreground.withAlphaComponent(CGFloat(PageTypography.tableScrollbarOpacity)).setFill()
+        NSBezierPath(roundedRect: thumb, xRadius: sideways.bar / 2, yRadius: sideways.bar / 2).fill()
+    }
+
     /// A picture sits on its anchor glyph, a blank of the picture's size laid out by `ThemedTextView`,
     /// with the picture's baseline on the text's. One whose bitmap is still on its way (a file's,
     /// `LocalPictures`) leaves its room empty.
@@ -509,11 +587,12 @@ final class InlineLayoutManager: NSLayoutManager {
             guard propertyForGlyph(at: glyph) == .controlCharacter else { return }
             willDrawPicture?(picture.image)
             guard !picture.image.representations.isEmpty else { return }
-            let fragment = lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-            let position = location(forGlyphAt: glyph)
-            let target = NSRect(x: origin.x + fragment.minX + position.x - (picture.box?.left ?? 0), y: origin.y + fragment.minY + position.y - picture.baseline,
-                                width: picture.size.width, height: picture.size.height)
-            picture.image.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            let target = rect(of: picture, atGlyph: glyph).offsetBy(dx: origin.x, dy: origin.y)
+            if let sideways = picture.sideways {
+                draw(picture, seenThrough: sideways, at: target)
+            } else {
+                picture.image.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            }
         }
     }
 }

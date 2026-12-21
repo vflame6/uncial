@@ -165,6 +165,25 @@ import UncialCore
         #expect(longest < .milliseconds(600), "the main actor stalled \(longest)")
     }
 
+    /// A table still too wide for its room with its cells wrapped is drawn whole, laid out as the page
+    /// lays it out in that room, with the room of the page's scroll bar at its foot: Live Preview scrolls
+    /// the picture sideways. (The picture was the part the page's scroll box shows, and the columns
+    /// beyond it could not be reached.) A table that fits is as wide as it is, as before.
+    @Test func drawsATableTooWideForItsRoomWhole() async throws {
+        let renderer = DiagramWebRenderer()
+        let columns = 1...14
+        let wide = "| " + columns.map { "Column\($0)Heading" }.joined(separator: " | ") + " |\n|" + String(repeating: "---|", count: columns.count)
+            + "\n| " + columns.map { "unbreakable_value_\($0)" }.joined(separator: " | ") + " |"
+        let cut = try #require(await renderer.image(for: DiagramRequest(kind: .table, source: wide, theme: .github, dark: false, scale: 1, width: 300)))
+        // In a room it fits, the same table: nothing in its cells wraps, so it is as wide either way.
+        let whole = try #require(await renderer.image(for: DiagramRequest(kind: .table, source: wide, theme: .github, dark: false, scale: 1, width: 4000)))
+        #expect(whole.size.width > 1000 && whole.size.width < 4000, "size \(whole.size)")
+        #expect(abs(cut.size.width - whole.size.width) <= 1, "\(cut.size) against \(whole.size)")
+        #expect(abs(cut.size.height - whole.size.height - PageTypography.tableScrollbar) < 0.01, "\(cut.size) against \(whole.size)")
+        let small = try #require(await renderer.image(for: DiagramRequest(kind: .table, source: "| a | b |\n|---|---|\n| 1 | 2 |", theme: .github, dark: false, scale: 1, width: 300)))
+        #expect(small.size.width <= 300 && small.size.height < whole.size.height + 1, "size \(small.size)")
+    }
+
     @Test func rasterizesMathForLivePreview() async throws {
         let renderer = DiagramWebRenderer()
         let request = MathRequest(tex: "\\frac{a}{b}", display: false, theme: .macOS, dark: false, fontSize: 13)

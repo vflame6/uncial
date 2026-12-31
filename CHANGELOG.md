@@ -2,6 +2,21 @@
 
 What changed for the people who use Uncial, newest first. `make release x.y.z` puts the section named after the version in front of the release's notes on GitHub, and refuses to release while notes still stand under Unreleased.
 
+## Unreleased
+
+### Large documents open faster and show whole in Live Preview
+
+- A long table is drawn, and so is everything after it. A table of some 25,000 characters and more left Live Preview blank from its place on.
+- Tables no longer appear a few words wide while a window opens, and they are in place within a fraction of a second instead of several seconds. Diagrams and formulas arrive the same way.
+- A table that is still being drawn keeps its room free instead of showing its source, so the text below it stays where it is. The tables in view are drawn first, wherever they are in the document.
+- While tables, diagrams and formulas arrive, the window stays responsive: scrolling and typing no longer stutter.
+- Typing no longer slows down as a document grows, in Live Preview, Split View and Raw Editor: a keystroke takes a few milliseconds in a document of a million characters. The colors and the rendered look of what was typed follow a moment later in a long document.
+- Documents of more than 200,000 characters are colored, and rendered in Live Preview, like any other; they used to stay plain text. Live Preview now renders documents of up to two million characters and shows a longer one as Raw Editor does; Markdown is colored up to five million characters, and a longer document is plain text. The status bar says so when it happens (Settings ▸ Editor ▸ *Show status bar*).
+- Typing in a document too long to color is as quick as in any other; it used to get slower with every megabyte.
+- A long document opens without holding the window: the text is there at once in Raw Editor and Split View, and in Live Preview the page appears as soon as it is worked out, a fraction of a second later.
+- A very large table is sharp on every screen and takes a fraction of the memory: only the part in view is kept at full sharpness.
+- Changing the mode is quicker. Coming back from Read Only, the editor is where you left it, with its undo history; it used to start over at the top.
+
 ## 1.3.1
 
 ### Wide tables can be read to their end

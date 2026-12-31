@@ -59,11 +59,12 @@ final class ScrollSyncController {
     /// The mode changed the panes that show. One that went keeps no target, and one that came is new, at
     /// its top unless a target was set for it in the same step: the editor's line starts over with a new
     /// editor (entering Split View then syncs the page to it, not to where an earlier editor was), and
-    /// the mark goes where the reader now looks, the editor when there is one.
-    func panesDidChange(editor: (was: Bool, now: Bool), preview: (was: Bool, now: Bool)) {
+    /// the mark goes where the reader now looks, the editor when there is one. An editor that was kept
+    /// while it was hidden comes back where it stood, at `editorLine`.
+    func panesDidChange(editor: (was: Bool, now: Bool), preview: (was: Bool, now: Bool), editorLine: Double? = nil) {
         keepTargets(editor: editor.now, preview: preview.now)
         if editor.now, !editor.was {
-            lastEditorLine = editorTarget?.line ?? 1
+            lastEditorLine = editorTarget?.line ?? editorLine ?? 1
         } else if editor.now {
             topLine = lastEditorLine
         } else if preview.now, !preview.was {

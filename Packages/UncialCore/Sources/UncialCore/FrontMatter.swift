@@ -5,6 +5,8 @@ public enum FrontMatter {
     public static func split(_ markdown: String) -> (frontMatter: String?, body: String) {
         var text = Substring(markdown)
         if text.hasPrefix("\u{FEFF}") { text = text.dropFirst() }
+        // Nearly every text has none, and says so on its first line.
+        guard startsWithDelimiter(text) else { return (nil, String(text)) }
         // "\r\n" is a single Character in Swift, so match both line endings explicitly.
         var lines = text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
         guard let first = lines.first, isDelimiter(first, allowDots: false) else {
@@ -22,10 +24,22 @@ public enum FrontMatter {
     public static func bodyLineOffset(of markdown: String) -> Int {
         var text = Substring(markdown)
         if text.hasPrefix("\u{FEFF}") { text = text.dropFirst() }
+        guard startsWithDelimiter(text) else { return 0 }
         let lines = text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
         guard let first = lines.first, isDelimiter(first, allowDots: false),
               let closing = lines.dropFirst().firstIndex(where: { isDelimiter($0, allowDots: true) }) else { return 0 }
         return closing + 1
+    }
+
+    /// Whether the text's first line is the delimiter front matter opens with. Asked before the text
+    /// is split into its lines: the editor asks at every keystroke, of texts of any length, and a
+    /// twentieth of what reading 185,000 characters took went into splitting a text that has none.
+    private static func startsWithDelimiter(_ text: Substring) -> Bool {
+        let bytes = text.utf8
+        let end = bytes.firstIndex(of: 0x0A) ?? bytes.endIndex
+        var line = text[..<end]
+        if line.utf8.last == 0x0D { line = line.dropLast() }
+        return isDelimiter(line, allowDots: false)
     }
 
     /// The block the page shows ahead of the body: a folded table with one row per top-level key

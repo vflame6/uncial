@@ -7,32 +7,41 @@ import AppKit
 enum AttributeDifference {
     /// The lines of `current` whose attributes are not `target`'s, in order, neighbors joined. The two
     /// hold the same text, whose line breaks `lines` knows.
+    ///
+    /// The two are read side by side, run by run, through Core Foundation: it hands out each run's
+    /// own dictionary, and an attributed string keeps one dictionary for all its runs of the same
+    /// attributes, shared with every other string's, so two runs that are alike are nearly always the
+    /// very same object. (Halving the text and comparing `attributedSubstring(from:)` copies, as this
+    /// did before, made every copy look its runs' dictionaries up again by their hash: 83 ms of a
+    /// keystroke's 230 in a text of 185,000 characters.)
     static func lines(of current: NSAttributedString, differingFrom target: NSAttributedString, lines: LineIndex) -> [NSRange] {
         let length = min(current.length, target.length)
-        guard length > 0, !current.isEqual(to: target) else { return [] }
+        guard length > 0 else { return [] }
+        let left = current as CFAttributedString
+        let right = target as CFAttributedString
         var ranges: [NSRange] = []
-        // Halves that are the same are done with in one comparison, so one changed line among thousands
-        // costs about two readings of the text.
-        func visit(_ lower: Int, _ upper: Int) {
-            let start = lines.start(ofLine: lower)
-            let range = NSRange(location: start, length: min(lines.start(ofLine: upper), length) - start)
-            guard range.length > 0 else { return }
-            // The first character settles most of a text that changed everywhere (another theme).
-            let startsAlike = (current.attributes(at: start, effectiveRange: nil) as NSDictionary).isEqual(to: target.attributes(at: start, effectiveRange: nil))
-            if startsAlike, current.attributedSubstring(from: range).isEqual(to: target.attributedSubstring(from: range)) { return }
-            guard upper - lower > 1 else {
-                if let last = ranges.last, NSMaxRange(last) == range.location {
-                    ranges[ranges.count - 1] = NSUnionRange(last, range)
-                } else {
-                    ranges.append(range)
-                }
-                return
+        var index = 0
+        var leftRun = CFRange()
+        var rightRun = CFRange()
+        while index < length {
+            let has = CFAttributedStringGetAttributes(left, index, &leftRun)
+            let wants = CFAttributedStringGetAttributes(right, index, &rightRun)
+            let end = max(index + 1, min(leftRun.location + leftRun.length, rightRun.location + rightRun.length, length))
+            if has === wants || CFEqual(has, wants) {
+                index = end
+                continue
             }
-            let middle = (lower + upper) / 2
-            visit(lower, middle)
-            visit(middle, upper)
+            // Every line the stretch has a character of, whole.
+            let start = lines.start(ofLine: lines.line(at: index))
+            let stop = min(lines.start(ofLine: lines.line(at: end - 1) + 1), length)
+            let range = NSRange(location: start, length: stop - start)
+            if let last = ranges.last, NSMaxRange(last) >= range.location {
+                ranges[ranges.count - 1] = NSUnionRange(last, range)
+            } else {
+                ranges.append(range)
+            }
+            index = max(end, stop)
         }
-        visit(0, lines.count)
         return ranges
     }
 }

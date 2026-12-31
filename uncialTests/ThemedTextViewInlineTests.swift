@@ -261,7 +261,7 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
     /// Restyles like the SwiftUI coordinator: once per text change.
     private final class RestylingDelegate: NSObject, NSTextViewDelegate {
         func textDidChange(_ notification: Notification) {
-            (notification.object as? ThemedTextView)?.rehighlight()
+            (notification.object as? ThemedTextView)?.textChanged()
         }
     }
 
@@ -300,6 +300,169 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
         #expect(!inline.markers.isHidden(1))
         inline.loadsRemoteImages = true
         #expect(requested == 1)
+    }
+
+    /// No table or diagram is asked for before the text has a width, and then for that width. SwiftUI
+    /// builds the editor at no width and sizes it after: the first pass asked for every table at 40
+    /// points, the least there is, and those pictures, a few words wide, stood in the text for as long
+    /// as the ones for the real width waited behind them on the stage (seconds, in a report of 16 tables).
+    @Test func picturesAreAskedForOnceTheTextHasItsWidth() {
+        var requests: [DiagramRequest] = []
+        let view = ThemedTextView.standalone()
+        view.presentation = .inline
+        view.diagramRenderer = { request, _ in requests.append(request) }
+        view.replaceText(with: "intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```mermaid\ngraph TD\n  A --> B\n```\n\nafter")
+        #expect(requests.isEmpty)
+        view.setFrameSize(NSSize(width: 900, height: 400))
+        #expect(requests.count == 2 && Set(requests.map(\.kind)) == [.diagram, .table])
+        #expect(requests.allSatisfy { $0.width > 400 }, "asked for \(requests.map(\.width))")
+    }
+
+    /// A picture that lands has its own block styled again, to the look a whole pass gives it, and no
+    /// pass runs over the text: every landing ran one (30 ms in a text of 85,000 characters, and a text
+    /// of 185,000 with 48 tables kept its window busy for eight seconds after it opened).
+    @Test func aLandingStylesItsBlockAlone() async {
+        let picture = NSImage.filled(with: .blue, size: NSSize(width: 100, height: 40))
+        let formula = MathPicture(image: NSImage.filled(with: .green, size: NSSize(width: 30, height: 12)), size: NSSize(width: 30, height: 12), baseline: 9)
+        var landings: [() -> Void] = []
+        let text = "intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nmiddle $x^2$ text\n\n```mermaid\ngraph TD\n  A --> B\n```\n\n$$\ny = x\n$$\n\nafter"
+        let inline = editor(text, presentation: .inline, caret: (text as NSString).length, width: 600, height: 400) { view in
+            view.diagramRenderer = { _, completion in landings.append { completion(picture) } }
+            view.mathRenderer = { _, completion in landings.append { completion(formula) } }
+        }
+        let anchor = (text as NSString).range(of: "| 1 | 2 |").location
+        func table() -> NSImage? { (inline.textStorage!.attribute(.mathPicture, at: anchor, effectiveRange: nil) as? MathPicture)?.image }
+        // Until they land the table has its room, and the diagram and the formulas their source.
+        #expect(landings.count == 4 && table().map(inline.isRoom) == true && inline.resolvedDiagrams.isEmpty && inline.resolvedMath.isEmpty)
+        let passes = inline.passes
+        landings.forEach { $0() }
+        await eventually { table() === picture && inline.resolvedDiagrams.count == 1 && inline.resolvedMath.count == 2 }
+        #expect(table() === picture && inline.resolvedTables.count == 1 && inline.resolvedDiagrams.count == 1 && inline.resolvedMath.count == 2)
+        #expect(inline.passes == passes, "\(inline.passes - passes) passes ran for the pictures")
+        let markers = inline.markers
+        let edits = StorageEdits.during(inline.textStorage!) { inline.rehighlight() }
+        #expect(edits.isEmpty, "a pass after the pictures landed restyled \(edits)")
+        #expect(inline.markers == markers)
+    }
+
+    /// A table whose picture is on its way has its room from the pass that asks: its source is
+    /// hidden under a picture of nothing as tall as the table is reckoned to be (`TableRoom`), and the
+    /// picture takes that place when it lands. The source showed until then, a moment of pipes and
+    /// dashes at every table when a window opened, and the text below moved by the difference. A
+    /// table that cannot be drawn gives the room up and shows its source.
+    @Test func aTableOnItsWayHasItsRoom() async throws {
+        let picture = NSImage.filled(with: .blue, size: NSSize(width: 100, height: 40))
+        var landings: [(NSImage?) -> Void] = []
+        var requests: [DiagramRequest] = []
+        let text = "intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nmiddle\n\n| c | d |\n|---|---|\n| 3 | 4 |\n| 5 | 6 |\n\nafter"
+        let inline = editor(text, presentation: .inline, caret: 0, width: 600, height: 400) { view in
+            view.diagramRenderer = { request, completion in
+                requests.append(request)
+                landings.append(completion)
+            }
+        }
+        let storage = inline.textStorage!
+        let anchors = ["| 1 | 2 |", "| 5 | 6 |"].map { (text as NSString).range(of: $0).location }
+        func shown(at anchor: Int) -> MathPicture? { storage.attribute(.mathPicture, at: anchor, effectiveRange: nil) as? MathPicture }
+        #expect(requests.count == 2 && inline.resolvedTables.count == 2)
+        for (anchor, request) in zip(anchors, requests) {
+            let room = try #require(shown(at: anchor))
+            #expect(inline.isRoom(room.image) && room.image.representations.isEmpty)
+            let height = try #require(TableRoom.height(of: request.source, width: request.width, typography: request.theme.typography, scale: request.scale))
+            #expect(abs(room.size.height - height) < 1, "the room is \(room.size.height) high, the table is reckoned \(height)")
+        }
+        // The tables' source is out of sight, cells and all.
+        let cells = ["| a | b |", "| c | d |"].map { (text as NSString).range(of: $0).location + 2 }
+        #expect(cells.allSatisfy { storage.attribute(.hiddenMarker, at: $0, effectiveRange: nil) != nil })
+        let passes = inline.passes
+        landings[0](picture)
+        landings[1](nil)
+        await eventually { shown(at: anchors[0])?.image === picture && inline.resolvedTables.count == 1 }
+        #expect(shown(at: anchors[0])?.image === picture)
+        #expect(inline.resolvedTables == [(text as NSString).range(of: "| a | b |").location], "the table that cannot be drawn kept its room")
+        #expect(storage.attribute(.hiddenMarker, at: cells[1], effectiveRange: nil) == nil, "the table that cannot be drawn does not show its source")
+        #expect(inline.passes == passes)
+        let edits = StorageEdits.during(storage) { inline.rehighlight() }
+        #expect(edits.isEmpty, "a pass after the pictures landed restyled \(edits)")
+    }
+
+    /// A picture kept in bands (a table too large for one bitmap) is drawn from the bands that are
+    /// here, the coarse picture of the whole standing in for the others, which are asked for; never
+    /// one over the other.
+    @Test func aBandedPictureIsDrawnFromItsBands() throws {
+        func image(_ color: NSColor, _ size: NSSize, pixels: NSSize) -> NSImage {
+            let image = NSImage(size: size)
+            image.addRepresentation(bitmap(width: Int(pixels.width), height: Int(pixels.height), background: color, flipped: false) { _ in })
+            return image
+        }
+        let size = NSSize(width: 300, height: 3000)
+        let coarse = image(.red, size, pixels: NSSize(width: 30, height: 300))
+        let bands = PictureBands(request: DiagramRequest(kind: .table, source: "", theme: .github, dark: false, scale: 1, width: 300), html: "", size: size, height: 1000, pixels: 1)
+        bands.attach(to: coarse)
+        var asked: [Set<Int>] = []
+        bands.draw = { asked.append($0.wanted) }
+        bands.keep(image(.blue, NSSize(width: 300, height: 1000), pixels: NSSize(width: 300, height: 1000)), at: 0)
+        let text = "| a | b |\n|---|---|\n| 1 | 2 |\n\nafter"
+        let inline = editor(text, presentation: .inline, caret: (text as NSString).length, width: 400, height: 3200) { view in
+            view.diagramRenderer = { _, completion in completion(coarse) }
+        }
+        let layoutManager = inline.layoutManager!
+        func render() -> NSBitmapImageRep {
+            bitmap(width: 400, height: 3200) { _ in
+                layoutManager.drawGlyphs(forGlyphRange: layoutManager.glyphRange(for: inline.textContainer!), at: inline.textContainerOrigin)
+            }
+        }
+        let x = Int(inline.textContainerOrigin.x + inline.textContainer!.lineFragmentPadding + 150)
+        func color(_ rep: NSBitmapImageRep, _ y: Int) -> NSColor? { rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) }
+        func isBlue(_ color: NSColor?) -> Bool { color.map { $0.blueComponent > 0.9 && $0.redComponent < 0.1 } ?? false }
+        func isRed(_ color: NSColor?) -> Bool { color.map { $0.redComponent > 0.9 && $0.blueComponent < 0.1 } ?? false }
+        func isGreen(_ color: NSColor?) -> Bool { color.map { $0.greenComponent > 0.9 && $0.redComponent < 0.1 && $0.blueComponent < 0.1 } ?? false }
+        var drawn = render()
+        let top = try #require((0..<3200).first { isBlue(color(drawn, $0)) || isRed(color(drawn, $0)) })
+        #expect(isBlue(color(drawn, top + 2)) && isBlue(color(drawn, top + 997)), "the first band is not its own bitmap")
+        #expect(isRed(color(drawn, top + 1003)) && isRed(color(drawn, top + 2990)), "the coarse picture does not stand in for the bands to come")
+        #expect(asked.last?.isSuperset(of: [1, 2]) == true, "the bands that show were not asked for: \(asked)")
+        bands.keep(image(.green, NSSize(width: 300, height: 1000), pixels: NSSize(width: 300, height: 1000)), at: 1)
+        drawn = render()
+        #expect(isBlue(color(drawn, top + 997)) && isGreen(color(drawn, top + 1003)) && isGreen(color(drawn, top + 1997)) && isRed(color(drawn, top + 2003)))
+    }
+
+    /// The renderer is handed a few pictures at a time, and of those that wait the ones whose room
+    /// shows go first, from the top: the stage draws in the order it is asked, and in a text of
+    /// hundreds of tables one scrolled to waited for every table above it.
+    @Test func theTablesThatShowAreDrawnFirst() async throws {
+        let picture = NSImage.filled(with: .blue, size: NSSize(width: 100, height: 40))
+        var requests: [DiagramRequest] = []
+        var landings: [(NSImage?) -> Void] = []
+        let tables = (1...12).map { "| table | \($0) |\n|---|---|\n| a | b |\n| c | d |\n| e | f |\n| g | h |\n" }
+        let text = "intro\n\n" + tables.joined(separator: "\ntext between\n\n") + "\nafter"
+        let window = EditorWindow(text, presentation: .inline, width: 600, height: 300) { view in
+            view.picturesAtATime = 1
+            view.diagramRenderer = { request, completion in
+                requests.append(request)
+                landings.append(completion)
+            }
+        }
+        defer { window.close() }
+        let view = window.textView
+        #expect(requests.count == 1 && requests[0].source.contains("| table | 1 |"))
+        // The ninth table is scrolled to: it is next, and the tenth, which shows under it.
+        let ninth = (text as NSString).range(of: "| table | 9 |").location
+        view.layoutManager?.ensureLayout(for: view.textContainer!)
+        view.scroll(toLine: Double(LineIndex(text: text).line(at: ninth)))
+        landings[0](picture)
+        #expect(requests.count == 2 && requests[1].source.contains("| table | 9 |"), "the second picture asked for is of \(requests.last?.source.prefix(14) ?? "")")
+        landings[1](picture)
+        #expect(requests.count == 3 && requests[2].source.contains("| table | 10 |"), "the third picture asked for is of \(requests.last?.source.prefix(15) ?? "")")
+        // With nothing more in sight the rest come in the text's order.
+        view.scroll(toLine: Double(LineIndex(text: text).count - 1))
+        var index = 2
+        while index < landings.count, index < 40 {
+            landings[index](picture)
+            index += 1
+        }
+        await eventually { view.resolvedTables.count == 12 && requests.count == 12 }
+        #expect(requests.count == 12 && Set(requests.map(\.source)).count == 12)
     }
 
     /// Resizing Live Preview asks for a new diagram picture only when the text width reaches another

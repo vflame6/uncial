@@ -5,7 +5,7 @@ import UncialCore
 /// knows, in both presentations: the block's text takes the foreground color (like the page's
 /// `pre`) and every token its scope's color from the theme's `SyntaxPalette`; the fence lines and
 /// blocks in unknown languages keep the code color the Markdown coloring gave them.
-enum CodeSyntaxStyle {
+nonisolated enum CodeSyntaxStyle {
     /// Longer blocks stay in the code color: this runs on every edit.
     static let blockLimit = 30_000
 

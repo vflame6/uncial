@@ -21,6 +21,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppSettings.shared.publishShared()
         // Scratch files of untitled documents that a crash left behind, a day and more ago.
         Task.detached(priority: .utility) { UntitledDocuments.shared.removeAbandoned() }
+        // Windows that open in Live Preview have their tables, diagrams and formulas drawn on the
+        // stage: it starts with the app, not with the first of them.
+        if AppSettings.shared.defaultEditorMode == .livePreview {
+            DiagramWebRenderer.shared.warmUp(theme: AppSettings.shared.theme)
+        }
     }
 
     /// `xcodebuild test` launches the app to host the unit tests, with the test bundle in its environment.

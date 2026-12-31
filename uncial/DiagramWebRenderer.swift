@@ -22,6 +22,9 @@ nonisolated struct DiagramRequest: Hashable {
     /// The room the editor has for the picture in points; diagrams that size to their container
     /// (mermaid.js gives them `width="100%"`) fill this before scaling.
     let width: CGFloat
+    /// The bitmap's pixels per point: the scale of the sharpest screen there is (`ThemedTextView`), so
+    /// that a screen of one pixel per point is not handed, and does not keep, four times the pixels it shows.
+    var pixels: CGFloat = 2
 }
 
 /// One formula as Live Preview wants it: KaTeX's MathML drawn by WebKit at the editor's size.
@@ -54,6 +57,8 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
     private var webView: WKWebView?
     private var window: NSWindow?
     private var pageLoaded: CheckedContinuation<Void, Never>?
+    /// The stage's page is loaded; mermaid.js is evaluated in it.
+    private var pageReady = false
     private var libraryLoaded = false
     private var stageTheme: Theme?
     /// What mermaid.js made of a source per theme, rejections included (nil), so a failing fence is not
@@ -115,7 +120,7 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
         let outcome = await serialized { () -> PreRenderedDiagram?? in
             // Another request may have drawn it while this one waited.
             if let cached = self.svgCache[key] { return cached }
-            guard !Task.isCancelled, let webView = await self.prepare(theme: theme) else { return nil }
+            guard !Task.isCancelled, let webView = await self.prepare(theme: theme, library: true) else { return nil }
             self.stageRenders += 1
             self.nextID += 1
             let id = self.nextID
@@ -211,12 +216,20 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
 
     // MARK: Bitmaps for Live Preview
 
-    /// The diagram drawn at its natural size times `request.scale`, with 2× pixels; nil when no
-    /// engine accepts it.
-    func image(for request: DiagramRequest) async -> NSImage? {
+    /// The picture drawn for `request` before, if it is still kept: an editor built anew (another mode,
+    /// another window on the same text) has its pictures in its first pass, with nothing to wait for.
+    func cachedImage(for request: DiagramRequest) -> NSImage? {
+        imageCache[request]
+    }
+
+    /// The diagram drawn at its natural size times `request.scale`, with `request.pixels` pixels a
+    /// point; nil when no engine accepts it, and when `isWanted` says no once the request's turn on the
+    /// stage has come: the editor asked for another width since, and nothing is drawn for the old one
+    /// (a window that opens asks at the width it starts with, then at its own).
+    func image(for request: DiagramRequest, isWanted: @escaping @MainActor () -> Bool = { true }) async -> NSImage? {
         if let cached = imageCache[request] { return cached }
         if request.kind == .table {
-            let image = await tableImage(for: request)
+            let image = await tableImage(for: request, isWanted: isWanted)
             if let image { cache(image, for: request) }
             return image
         }
@@ -232,24 +245,28 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
             return nil
         }
         let image = await serialized { () -> NSImage? in
-            guard let webView = await self.prepare(theme: request.theme) else { return nil }
+            guard isWanted(), let webView = await self.prepare(theme: request.theme) else { return nil }
             self.ensureWindow(around: webView)
+            self.unstage(in: webView)
             webView.appearance = NSAppearance(named: request.dark ? .darkAqua : .aqua)
             let measure = """
+            window.scrollTo(0, 0);
             const stage = document.getElementById("stage");
+            stage.style.zoom = "";
+            stage.style.textAlign = "";
             stage.style.width = width + "px";
             stage.style.fontSize = "";
             stage.style.padding = "";
             stage.innerHTML = svg;
-            await new Promise(resolve => setTimeout(resolve, 30));
+            \(Self.awaitScheme)
             const box = stage.querySelector("svg").getBoundingClientRect();
             return [box.left + window.scrollX, box.top + window.scrollY, box.width, box.height];
             """
             let width = max(120, min(request.width, 4000)).rounded()
-            guard let box = try? await self.withTimeout({ try await webView.callAsyncJavaScript(measure, arguments: ["svg": svg, "width": width], in: nil, contentWorld: .page) }) as? [Double],
+            guard let box = try? await self.withTimeout({ try await webView.callAsyncJavaScript(measure, arguments: ["svg": svg, "width": width, "dark": request.dark], in: nil, contentWorld: .page) }) as? [Double],
                   box.count == 4, box[2] > 0, box[3] > 0 else { return nil }
             let rect = CGRect(x: box[0], y: box[1], width: box[2].rounded(.up), height: box[3].rounded(.up))
-            return await self.snapshot(of: rect, pixelsPerPoint: 2 * request.scale, pointSize: NSSize(width: rect.width * request.scale, height: rect.height * request.scale), in: webView)
+            return await self.snapshot(of: rect, pixelsPerPoint: request.pixels * request.scale, pointSize: NSSize(width: rect.width * request.scale, height: rect.height * request.scale), in: webView)
         }
         if let image { cache(image, for: request) }
         return image
@@ -266,54 +283,184 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
     /// instead, laid out as in the box, with the room of the box's scroll bar at its foot
     /// (`PageTypography.tableScrollbar`), so the picture comes wider than `request.width` and Live
     /// Preview scrolls it sideways (`MathPicture.Sideways`). No wider than `widestTable`, though.
-    private func tableImage(for request: DiagramRequest) async -> NSImage? {
+    private func tableImage(for request: DiagramRequest, isWanted: @escaping @MainActor () -> Bool) async -> NSImage? {
         let source = request.source
-        let html = await Task.detached(priority: .userInitiated) { MarkdownRenderer().renderBody(source) }.value
+        // Rendered beside the stage's queue, and taken in the picture's turn: the pictures of a text
+        // come in the order they were asked for, the top of the text first (waited for here, a short
+        // table's picture overtook the long ones before it).
+        let rendering = Task.detached(priority: .userInitiated) { MarkdownRenderer().renderBody(source) }
         return await serialized { () -> NSImage? in
-            guard let webView = await self.prepare(theme: request.theme) else { return nil }
-            self.ensureWindow(around: webView)
-            webView.appearance = NSAppearance(named: request.dark ? .darkAqua : .aqua)
-            let measure = """
-            const stage = document.getElementById("stage");
-            stage.style.zoom = zoom;
-            stage.style.width = (width / zoom) + "px";
-            stage.style.fontSize = "";
-            stage.style.padding = "";
-            stage.style.textAlign = "left";
-            stage.innerHTML = html;
-            await new Promise(resolve => setTimeout(resolve, 30));
-            const table = stage.querySelector("details.front-matter") || stage.querySelector("table");
-            if (!table) { return null; }
-            let foot = 0;
-            if (table.tagName === "TABLE" && table.scrollWidth > table.clientWidth) {
-                // What the box scrolls is the table at the least width its cells wrap to.
-                table.style.width = "min-content";
-                table.style.maxWidth = (limit / zoom) + "px";
-                table.style.overflow = "hidden";
-                foot = bar;
-            }
-            const box = table.getBoundingClientRect();
-            return [box.left + window.scrollX, box.top + window.scrollY, box.width, box.height + foot];
-            """
-            let width = max(40, min(request.width, 4000)).rounded(.down)
-            let arguments: [String: Any] = ["html": html, "width": Double(width), "zoom": Double(request.scale), "limit": Double(Self.widestTable),
-                                            "bar": PageTypography.tableScrollbar * Double(request.scale)]
-            guard let box = try? await self.withTimeout({ try await webView.callAsyncJavaScript(measure, arguments: arguments, in: nil, contentWorld: .page) }) as? [Double],
-                  box.count == 4, box[2] > 0, box[3] > 0 else {
-                _ = try? await self.withTimeout { try await webView.callAsyncJavaScript(Self.clearStage, arguments: [:], in: nil, contentWorld: .page) }
+            guard isWanted() else {
+                rendering.cancel()
                 return nil
             }
-            let rect = CGRect(x: box[0], y: box[1], width: box[2], height: box[3])
-            return await self.snapshot(of: rect, pixelsPerPoint: 2, pointSize: rect.size, in: webView)
+            let html = await rendering.value
+            guard let webView = await self.prepare(theme: request.theme) else { return nil }
+            self.ensureWindow(around: webView)
+            self.unstage(in: webView)
+            guard let rect = await self.stage(table: html, for: request, in: webView) else { return nil }
+            // A picture of too many pixels is a coarse one of the whole, with bands drawn as they show.
+            if rect.width * rect.height * request.pixels * request.pixels > self.wholePixels {
+                return await self.banded(request, html: html, rect: rect, in: webView)
+            }
+            return await self.snapshot(of: rect, pixelsPerPoint: request.pixels, pointSize: rect.size, in: webView)
         }
     }
+
+    /// Puts the table `html` is on the stage as `request` asks and returns its box in the page; nil,
+    /// and the stage cleared, when there is none.
+    private func stage(table html: String, for request: DiagramRequest, in webView: WKWebView) async -> CGRect? {
+        webView.appearance = NSAppearance(named: request.dark ? .darkAqua : .aqua)
+        let measure = """
+        window.scrollTo(0, 0);
+        const stage = document.getElementById("stage");
+        stage.style.zoom = zoom;
+        stage.style.width = (width / zoom) + "px";
+        stage.style.fontSize = "";
+        stage.style.padding = "";
+        stage.style.textAlign = "left";
+        stage.innerHTML = html;
+        \(Self.awaitScheme)
+        const table = stage.querySelector("details.front-matter") || stage.querySelector("table");
+        if (!table) { return null; }
+        let foot = 0;
+        if (table.tagName === "TABLE" && table.scrollWidth > table.clientWidth) {
+            // What the box scrolls is the table at the least width its cells wrap to.
+            table.style.width = "min-content";
+            table.style.maxWidth = (limit / zoom) + "px";
+            table.style.overflow = "hidden";
+            foot = bar;
+        }
+        const box = table.getBoundingClientRect();
+        return [box.left + window.scrollX, box.top + window.scrollY, box.width, box.height + foot];
+        """
+        let width = max(40, min(request.width, 4000)).rounded(.down)
+        let arguments: [String: Any] = ["html": html, "width": Double(width), "zoom": Double(request.scale), "limit": Double(Self.widestTable),
+                                        "bar": PageTypography.tableScrollbar * Double(request.scale), "dark": request.dark]
+        guard let box = try? await self.withTimeout({ try await webView.callAsyncJavaScript(measure, arguments: arguments, in: nil, contentWorld: .page) }) as? [Double],
+              box.count == 4, box[2] > 0, box[3] > 0 else {
+            _ = try? await self.withTimeout { try await webView.callAsyncJavaScript(Self.clearStage, arguments: [:], in: nil, contentWorld: .page) }
+            return nil
+        }
+        return CGRect(x: box[0], y: box[1], width: box[2], height: box[3])
+    }
+
+    // MARK: A table too large for one bitmap
+
+    /// A table's picture with more pixels than this is not one bitmap (48 MB): a report's table of
+    /// 1,400 by 20,000 points is 110 million pixels at two a point, 440 MB, and drawn with fewer it
+    /// is not sharp. It is a coarse picture of the whole, `coarsePixels` at most, and bands of
+    /// `bandPixels` at most across it (`PictureBands`), drawn when they show and kept within
+    /// `bandLimit` bytes for all tables together.
+    var wholePixels: CGFloat = 12_000_000
+    var coarsePixels: CGFloat = 2_000_000
+    var bandPixels: CGFloat = 2_000_000
+    var bandLimit = 64 * 1024 * 1024
+    /// A band is no shorter and no taller than this, in points.
+    private static let bandHeights: ClosedRange<CGFloat> = 128...2048
+
+    /// The table whose bands are being drawn stays on the stage between them, and its box.
+    private weak var staged: PictureBands?
+    private var stagedBox = CGRect.zero
+    /// The bands that are kept, the ones drawn longest ago first.
+    private var keptBands: [(bands: () -> PictureBands?, index: Int, bytes: Int)] = []
+
+    /// The coarse picture of the table on the stage, with its bands to come.
+    private func banded(_ request: DiagramRequest, html: String, rect: CGRect, in webView: WKWebView) async -> NSImage? {
+        let density = min(request.pixels, (coarsePixels / max(rect.width * rect.height, 1)).squareRoot())
+        guard let coarse = await snapshot(of: rect, pixelsPerPoint: density, pointSize: rect.size, in: webView, clears: false) else { return nil }
+        let height = (bandPixels / max(rect.width * request.pixels * request.pixels, 1)).rounded(.down)
+        let bands = PictureBands(request: request, html: html, size: rect.size, height: min(max(height, Self.bandHeights.lowerBound), Self.bandHeights.upperBound),
+                                 pixels: request.pixels)
+        bands.draw = { [weak self] in self?.drawBands(of: $0) }
+        bands.attach(to: coarse)
+        staged = bands
+        stagedBox = rect
+        return coarse
+    }
+
+    /// Has every band of `bands` that is wanted and not here drawn, each in its turn on the stage.
+    private func drawBands(of bands: PictureBands) {
+        for index in bands.wanted.sorted() where bands.image(at: index) == nil && !bands.pending.contains(index) {
+            bands.pending.insert(index)
+            Task { @MainActor [weak self, weak bands] in
+                guard let self, let bands else { return }
+                let image = await self.band(index, of: bands)
+                bands.pending.remove(index)
+                guard let image else { return }
+                bands.keep(image, at: index)
+                self.keep(index, of: bands, bytes: Self.bytes(of: image))
+                NotificationCenter.default.post(name: PictureBands.landed, object: bands)
+            }
+        }
+    }
+
+    /// Band `index` of the table at full sharpness; nil when it is no longer wanted once its turn
+    /// has come (the view was scrolled on), or cannot be drawn.
+    func band(_ index: Int, of bands: PictureBands) async -> NSImage? {
+        await serialized { () -> NSImage? in
+            guard bands.wanted.contains(index), bands.image(at: index) == nil, let webView = await self.prepare(theme: bands.request.theme) else { return nil }
+            self.ensureWindow(around: webView)
+            if self.staged !== bands {
+                self.unstage(in: webView)
+                guard let box = await self.stage(table: bands.html, for: bands.request, in: webView) else { return nil }
+                self.staged = bands
+                self.stagedBox = box
+            }
+            let band = bands.rect(of: index)
+            let rect = CGRect(x: self.stagedBox.minX, y: self.stagedBox.minY + band.minY, width: self.stagedBox.width, height: band.height)
+            guard rect.height > 0 else { return nil }
+            return await self.snapshot(of: rect, pixelsPerPoint: bands.pixels, pointSize: rect.size, in: webView, scrolls: true, clears: false)
+        }
+    }
+
+    /// Notes a band that was drawn, and gives up the ones drawn longest ago that are not wanted now
+    /// once all of them together are more than `bandLimit`.
+    private func keep(_ index: Int, of bands: PictureBands, bytes: Int) {
+        keptBands.removeAll { entry in
+            guard let other = entry.bands() else { return true }
+            return other === bands && entry.index == index
+        }
+        keptBands.append(({ [weak bands] in bands }, index, bytes))
+        var total = keptBands.reduce(0) { $0 + $1.bytes }
+        var position = 0
+        while total > bandLimit, position < keptBands.count - 1 {
+            let entry = keptBands[position]
+            guard let other = entry.bands(), !other.wanted.contains(entry.index) else {
+                position += 1
+                continue
+            }
+            other.drop(entry.index)
+            total -= entry.bytes
+            keptBands.remove(at: position)
+        }
+    }
+
+    /// Before anything else goes on the stage: the table kept there for its bands is forgotten, and
+    /// the stage has its own size again.
+    private func unstage(in webView: WKWebView) {
+        staged = nil
+        if self.webView === webView, webView.frame.size != Self.stageSize {
+            window?.setContentSize(Self.stageSize)
+            webView.frame = NSRect(origin: .zero, size: Self.stageSize)
+        }
+    }
+
+    /// Waits, in a stage script, until the page has the color scheme asked for (`dark`): the view's
+    /// appearance, set just before, reaches the page a moment later. Nearly always it is there already;
+    /// every picture used to wait 30 ms here instead, a second and a half for a text of fifty tables.
+    private static let awaitScheme = """
+    for (let turn = 0; turn < 200 && window.matchMedia("(prefers-color-scheme: dark)").matches !== dark; turn++) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    """
 
     /// The widest picture of a table, in points: a wider table is cut there. The bitmap has twice as
     /// many pixels each way and stays in memory while the table shows.
     static let widestTable: CGFloat = 6000
 
     /// Empties the stage and takes back what a table's picture set on it.
-    private static let clearStage = "const stage = document.getElementById('stage'); stage.innerHTML = ''; stage.style.zoom = ''; stage.style.textAlign = '';"
+    private static let clearStage = "const stage = document.getElementById('stage'); stage.innerHTML = ''; stage.style.zoom = ''; stage.style.textAlign = ''; window.scrollTo(0, 0);"
 
     private func cache(_ image: NSImage, for request: DiagramRequest) {
         guard imageCache.updateValue(image, forKey: request) == nil else { return }
@@ -339,20 +486,24 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
         let picture = await serialized { () -> MathPicture? in
             guard let webView = await self.prepare(theme: request.theme) else { return nil }
             self.ensureWindow(around: webView)
+            self.unstage(in: webView)
             webView.appearance = NSAppearance(named: request.dark ? .darkAqua : .aqua)
             // The marker, an empty inline block, sits on the baseline of the formula's line.
             let measure = """
+            window.scrollTo(0, 0);
             const stage = document.getElementById("stage");
+            stage.style.zoom = "";
+            stage.style.textAlign = "";
             stage.style.width = "max-content";
             stage.style.fontSize = size + "px";
             stage.style.padding = "4px";
             stage.innerHTML = html + '<span id="stage-baseline" style="display: inline-block; width: 0; height: 0"></span>';
-            await new Promise(resolve => setTimeout(resolve, 30));
+            \(Self.awaitScheme)
             const box = (stage.querySelector("math") || stage.firstElementChild).getBoundingClientRect();
             const marker = document.getElementById("stage-baseline").getBoundingClientRect();
             return [box.left + window.scrollX, box.top + window.scrollY, box.width, box.height, marker.top + window.scrollY];
             """
-            guard let box = try? await self.withTimeout({ try await webView.callAsyncJavaScript(measure, arguments: ["html": html, "size": Double(request.fontSize)], in: nil, contentWorld: .page) }) as? [Double],
+            guard let box = try? await self.withTimeout({ try await webView.callAsyncJavaScript(measure, arguments: ["html": html, "size": Double(request.fontSize), "dark": request.dark], in: nil, contentWorld: .page) }) as? [Double],
                   box.count == 5, box[2] > 0, box[3] > 0 else { return nil }
             // One pixel around the box for ink that overhangs it.
             let rect = CGRect(x: floor(box[0]) - 1, y: floor(box[1]) - 1, width: ceil(box[0] + box[2]) - floor(box[0]) + 2, height: ceil(box[1] + box[3]) - floor(box[1]) + 2)
@@ -369,22 +520,75 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
     }
 
     /// The page area `rect` at `pixelsPerPoint`, sized `pointSize`; the viewport grows to cover it
-    /// first (the snapshot covers the viewport only), and the stage is cleared after.
-    private func snapshot(of rect: CGRect, pixelsPerPoint: CGFloat, pointSize: NSSize, in webView: WKWebView) async -> NSImage? {
-        if rect.maxX > webView.frame.width || rect.maxY > webView.frame.height {
-            let size = NSSize(width: max(webView.frame.width, rect.maxX + 40), height: max(webView.frame.height, rect.maxY + 40))
+    /// first (the snapshot covers the viewport only) and goes back to its size after, and the stage is
+    /// cleared. A picture that would have more than `mostPixels` is drawn with that many, less sharp.
+    ///
+    /// With `scrolls` the page is scrolled to the rect instead, and the viewport only as large as the
+    /// rect: a band of a table of 20,000 points. Without `clears` what is on the stage stays there.
+    private func snapshot(of rect: CGRect, pixelsPerPoint: CGFloat, pointSize: NSSize, in webView: WKWebView, scrolls: Bool = false, clears: Bool = true) async -> NSImage? {
+        var seen = rect
+        let needed = scrolls ? NSSize(width: rect.maxX, height: rect.height + 2 * Self.bandMargin) : NSSize(width: rect.maxX, height: rect.maxY)
+        let grows = needed.width > webView.frame.width || needed.height > webView.frame.height
+        if grows {
+            let size = NSSize(width: max(webView.frame.width, needed.width + 40), height: max(webView.frame.height, needed.height + 40))
             window?.setContentSize(size)
             webView.frame = NSRect(origin: .zero, size: size)
-            try? await Task.sleep(for: .milliseconds(50))
+            // The page has its new size a moment later.
+            _ = try? await withTimeout {
+                try await webView.callAsyncJavaScript(Self.awaitViewport, arguments: ["width": Double(needed.width), "height": Double(needed.height)], in: nil, contentWorld: .page)
+            }
+        }
+        if scrolls {
+            // As far as the page goes: its end is no further down than the rect's.
+            guard let scrolled = try? await withTimeout({
+                try await webView.callAsyncJavaScript(Self.scrollPage, arguments: ["top": Double(max(0, rect.minY - Self.bandMargin))], in: nil, contentWorld: .page)
+            }) as? Double else { return nil }
+            seen = rect.offsetBy(dx: 0, dy: -CGFloat(scrolled))
+            guard seen.minY >= 0, seen.maxY <= webView.frame.height else { return nil }
         }
         let configuration = WKSnapshotConfiguration()
-        configuration.rect = rect
-        configuration.snapshotWidth = NSNumber(value: Double(rect.width * pixelsPerPoint))
-        guard let snapshot = try? await withTimeout({ try await webView.takeSnapshot(configuration: configuration) }) else { return nil }
-        snapshot.size = pointSize
-        _ = try? await withTimeout { try await webView.callAsyncJavaScript(Self.clearStage, arguments: [:], in: nil, contentWorld: .page) }
+        configuration.rect = seen
+        let density = min(pixelsPerPoint, (Self.mostPixels / max(rect.width * rect.height, 1)).squareRoot())
+        configuration.snapshotWidth = NSNumber(value: Double(rect.width * density))
+        let snapshot = try? await withTimeout({ try await webView.takeSnapshot(configuration: configuration) })
+        if snapshot != nil, clears {
+            _ = try? await withTimeout { try await webView.callAsyncJavaScript(Self.clearStage, arguments: [:], in: nil, contentWorld: .page) }
+        }
+        // After a timeout the stage is gone, with its window. A table kept for its bands keeps the
+        // viewport of a band until something else is staged (`unstage`).
+        if grows, !scrolls, self.webView === webView {
+            window?.setContentSize(Self.stageSize)
+            webView.frame = NSRect(origin: .zero, size: Self.stageSize)
+        }
+        snapshot?.size = pointSize
         return snapshot
     }
+
+    /// The room the viewport has above and below a band it is scrolled to.
+    private static let bandMargin: CGFloat = 20
+
+    /// Scrolls the page to `top`, or as far as it goes, and says where it stands. (No frame is
+    /// waited for: a page that is never shown gets none, and the snapshot is taken of the page as it
+    /// is then.)
+    private static let scrollPage = """
+    window.scrollTo(0, top);
+    return window.scrollY;
+    """
+
+    /// The stage's size between pictures. A picture larger than this has the stage grow for its
+    /// snapshot; left that large (a table of 20,000 points), the page kept that much of itself drawn.
+    private static let stageSize = NSSize(width: 1200, height: 900)
+
+    /// The most pixels of one picture: 128 MB of them. A table of 1,400 by 20,000 points has 110
+    /// million at two pixels a point, and is drawn at one.
+    static let mostPixels: CGFloat = 32_000_000
+
+    /// Waits, in a stage script, until the page is `width` by `height` at least.
+    private static let awaitViewport = """
+    for (let turn = 0; turn < 200 && (window.innerWidth < width || window.innerHeight < height); turn++) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    """
 
     /// Snapshots need the view in a window; it is never shown.
     private func ensureWindow(around webView: WKWebView) {
@@ -397,9 +601,24 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
 
     // MARK: The stage
 
-    /// The web view with the page for `theme` loaded and mermaid.js evaluated, or nil when the
-    /// library is missing.
-    private func prepare(theme: Theme) async -> WKWebView? {
+    /// Has the stage built before the first picture is asked for: its process takes a moment to
+    /// start, which the first table of a window otherwise waits for, as source.
+    func warmUp(theme: Theme) {
+        guard webView == nil, !isWarmingUp else { return }
+        isWarmingUp = true
+        Task { @MainActor in
+            await self.serialized { _ = await self.prepare(theme: theme) }
+            self.isWarmingUp = false
+        }
+    }
+
+    private var isWarmingUp = false
+
+    /// The web view with the page for `theme` loaded, and with `library` mermaid.js evaluated in it
+    /// (nil when that is missing). Only the diagrams mermaid.js draws need the library: tables,
+    /// formulas and beautiful-mermaid's drawings are on the stage without the quarter of a second it
+    /// takes to read 5.6 MB of script.
+    private func prepare(theme: Theme, library: Bool = false) async -> WKWebView? {
         let webView: WKWebView
         if let existing = self.webView {
             webView = existing
@@ -411,7 +630,7 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
             if let rules = await RemoteContentBlocker.shared.ruleList() {
                 configuration.userContentController.add(rules)
             }
-            let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 1200, height: 900), configuration: configuration)
+            let view = WKWebView(frame: NSRect(origin: .zero, size: Self.stageSize), configuration: configuration)
             // Transparent snapshots, so a picture shows the editor's selection through (the page's own
             // background is transparent too).
             view.setValue(false, forKey: "drawsBackground")
@@ -419,8 +638,7 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
             self.webView = view
             webView = view
         }
-        if !libraryLoaded {
-            guard let url = Self.libraryURL, let library = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        if !pageReady {
             let loaded = try? await withTimeout { () -> Bool in
                 await withCheckedContinuation { continuation in
                     self.pageLoaded = continuation
@@ -431,8 +649,14 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
             pageLoaded = nil
             guard loaded == true else { return nil }
             stageTheme = theme
+            pageReady = true
+            libraryLoaded = false
+            staged = nil
+        }
+        if library, !libraryLoaded {
+            guard let url = Self.libraryURL, let source = try? String(contentsOf: url, encoding: .utf8) else { return nil }
             guard (try? await withTimeout({ () -> Bool in
-                await self.evaluate(library, in: webView)
+                await self.evaluate(source, in: webView)
                 return true
             })) == true else { return nil }
             libraryLoaded = true
@@ -445,6 +669,7 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
                 return true
             })) == true else { return nil }
             stageTheme = theme
+            staged = nil
         }
         return webView
     }
@@ -491,7 +716,9 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         pageLoaded?.resume()
         pageLoaded = nil
+        pageReady = false
         libraryLoaded = false
+        staged = nil
     }
 
     /// Whether `script` runs to its end on the stage the way a render's calls do: one at a time, and
@@ -558,8 +785,10 @@ final class DiagramWebRenderer: NSObject, WKNavigationDelegate {
     private func resetStage() {
         pageLoaded?.resume()
         pageLoaded = nil
+        pageReady = false
         libraryLoaded = false
         stageTheme = nil
+        staged = nil
         guard let webView else { return }
         webView.navigationDelegate = nil
         let identifier = NSSelectorFromString("_webProcessIdentifier")

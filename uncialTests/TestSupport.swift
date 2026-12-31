@@ -150,7 +150,7 @@ final class EditorWindow: NSObject, NSTextViewDelegate {
     }
 
     func textDidChange(_ notification: Notification) {
-        textView.rehighlight()
+        textView.textChanged()
     }
 
     func close() {

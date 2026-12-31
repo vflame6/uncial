@@ -10,6 +10,15 @@ final class EditorHandle {
     /// A line the caret was sent to while no editor was there (the mode that shows one is still arriving).
     private var caretLine: Int?
 
+    /// The look the editor has, or had when it last showed: an editor that is kept while Read Only
+    /// hides it is not styled for a mode it does not show in.
+    var presentation = EditorPresentation.source
+
+    /// The 1-based line at the top of the editor, wherever it is; nil without one.
+    var topLine: Double? {
+        textView.map { $0.visibleTopLine() + 1 }
+    }
+
     func performFind(_ action: NSTextFinder.Action) {
         guard let textView, let window = textView.window else { return }
         window.makeFirstResponder(textView)

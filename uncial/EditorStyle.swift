@@ -4,7 +4,7 @@ import UncialCore
 /// Fonts and colors for the editor. The source look is SF Mono with the theme's palette (or the
 /// system colors); the rendered look, which Live Preview gives every line but the caret's, follows
 /// the theme's page: the system font at the page's body and heading sizes and line heights.
-struct EditorStyle {
+nonisolated struct EditorStyle {
     let theme: Theme
     let background: NSColor
     let foreground: NSColor
@@ -26,6 +26,9 @@ struct EditorStyle {
     let body: NSFont
     /// The rendered look's colors: the page's own.
     let page: PageColors
+    /// The page's accent as the appearance draws it, for what is drawn into a picture of text (a
+    /// footnote's number): resolved here, on the main thread, where an appearance can be asked.
+    let resolvedAccent: NSColor
 
     /// The colors of the rendered page, by the stylesheet's variable: `--fg`, `--heading`, `--muted`,
     /// `--accent`, `--border`, `--border-muted`, `--code-bg`, `--code-fg` (nil where the sheet says
@@ -47,7 +50,7 @@ struct EditorStyle {
         let strong: NSColor?
     }
 
-    init(theme: Theme, isDark: Bool, size: CGFloat = 13) {
+    @MainActor init(theme: Theme, isDark: Bool, size: CGFloat = 13) {
         self.theme = theme
         self.size = size
         self.isDark = isDark
@@ -82,10 +85,11 @@ struct EditorStyle {
                               rowAlt: NSColor.alternatingContentBackgroundColors[1], quoteBorder: .quaternaryLabelColor, mark: .findHighlightColor,
                               strong: nil)
         }
+        resolvedAccent = Self.resolved(page.accent, isDark: isDark)
     }
 
     /// `color` as the appearance draws it, in sRGB.
-    static func resolved(_ color: NSColor, isDark: Bool) -> NSColor {
+    @MainActor static func resolved(_ color: NSColor, isDark: Bool) -> NSColor {
         var resolved = color
         NSAppearance(named: isDark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
             resolved = color.usingColorSpace(.sRGB) ?? color
@@ -160,11 +164,25 @@ struct EditorStyle {
     /// `lineHeightMultiple` that gives `font` a line height of `lineHeight` times its size, as CSS
     /// would: the factor applies to the layout manager's default line height for the font.
     func lineHeightMultiple(for font: NSFont, lineHeight: Double) -> CGFloat {
-        let natural = Self.measure.defaultLineHeight(for: font)
+        let natural = Self.naturalLineHeight(of: font)
         return natural > 0 ? font.pointSize * CGFloat(lineHeight) / natural : 1
     }
 
-    private static let measure = NSLayoutManager()
+    /// The line height the text system gives `font` by itself, asked once per font: a pass may be
+    /// worked out away from the main thread, and the layout manager that says it is one for all.
+    private static func naturalLineHeight(of font: NSFont) -> CGFloat {
+        measuring.withLock {
+            if let height = naturalHeights[font] { return height }
+            let height = measure.defaultLineHeight(for: font)
+            if naturalHeights.count > 512 { naturalHeights.removeAll() }
+            naturalHeights[font] = height
+            return height
+        }
+    }
+
+    nonisolated(unsafe) private static let measure = NSLayoutManager()
+    nonisolated(unsafe) private static var naturalHeights: [NSFont: CGFloat] = [:]
+    private static let measuring = NSLock()
 
     /// The line box CSS gives a line set in `font` with a `line-height` of `lineHeight`: that many
     /// times the font's size, with the font's ascent and descent centered in it (CoreText's, which
@@ -184,14 +202,14 @@ struct EditorStyle {
 
     /// The line height the text system gives `font` by itself.
     func naturalLineHeight(of font: NSFont) -> CGFloat {
-        Self.measure.defaultLineHeight(for: font)
+        Self.naturalLineHeight(of: font)
     }
 
     /// The caret's lines in Live Preview: the source font at the page's line height, the text centered
     /// in its line (half the extra room above it through `lineHeightMultiple`, half below through
     /// `lineSpacing`), so a revealed paragraph that wraps or a revealed block keeps the page's rhythm.
     func revealedParagraphStyle() -> NSMutableParagraphStyle {
-        let natural = Self.measure.defaultLineHeight(for: regular)
+        let natural = Self.naturalLineHeight(of: regular)
         let half = max(0, regular.pointSize * CGFloat(typography.lineHeight) - natural) / 2
         let style = NSMutableParagraphStyle()
         style.lineHeightMultiple = natural > 0 ? (natural + half) / natural : 1
@@ -220,7 +238,7 @@ struct EditorStyle {
     }
 }
 
-extension NSColor {
+nonisolated extension NSColor {
     convenience init(rgb: UInt32) {
         self.init(
             srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255,

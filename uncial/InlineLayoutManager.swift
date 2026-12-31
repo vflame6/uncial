@@ -30,9 +30,16 @@ final class InlineLayoutManager: NSLayoutManager {
     /// Off where the page has `-webkit-font-smoothing: antialiased` (the macOS theme): its glyphs are
     /// drawn without the stem darkening AppKit adds, which reads as a heavier weight next to the page.
     var smoothsFonts = true
+    /// Set while the text is not to show: a long text in Live Preview whose look is still on its way
+    /// (`ThemedTextView.hideUntilStyled()`). Nothing of it is drawn, neither behind the glyphs nor they.
+    var hidesText = false
 
     private var scale: CGFloat { style.scale }
     private var radius: CGFloat { CGFloat(style.typography.radius) * scale }
+
+    /// Called when the text's characters have changed, before anything is laid out again; with true
+    /// when the change is all of the text (another text put in its place).
+    var charactersChanged: ((Bool) -> Void)?
 
     /// Where the text's characters changed since `takeEditedRange()` last asked: what lies before
     /// `start` and the last `tail` characters did not.
@@ -44,6 +51,9 @@ final class InlineLayoutManager: NSLayoutManager {
             let range = NSUnionRange(newCharRange, invalidatedCharRange)
             let tail = max(0, textStorage.length - NSMaxRange(range))
             edited = (min(edited?.start ?? range.location, range.location), min(edited?.tail ?? tail, tail))
+            // Before the layout below: it may resize the view and scroll it, and whoever hears of
+            // that asks where the text's lines are.
+            charactersChanged?(newCharRange.location == 0 && newCharRange.length == textStorage.length)
         }
         super.processEditing(for: textStorage, edited: editMask, range: newCharRange, changeInLength: delta, invalidatedRange: invalidatedCharRange)
     }
@@ -80,6 +90,7 @@ final class InlineLayoutManager: NSLayoutManager {
     }
 
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        guard !hidesText else { return }
         guard let storage = textStorage else {
             super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
             return
@@ -94,6 +105,8 @@ final class InlineLayoutManager: NSLayoutManager {
         enumerateLineFragments(forGlyphRange: glyphsToShow) { rect, used, container, fragmentGlyphs, _ in
             let characters = self.characterRange(forGlyphRange: fragmentGlyphs, actualGlyphRange: nil)
             guard characters.location < text.length else { return }
+            // A line of a long hidden stretch has no height and nothing to draw; a big table has one per row.
+            guard rect.height > 0 || !ThemedTextView.isHiddenLine(characters, of: storage) else { return }
             let paragraph = self.flow(at: characters.location, storage: storage, text: text)
             let box = NSRect(x: rect.minX + origin.x, y: used.minY + origin.y, width: rect.width, height: used.height)
             let endsParagraph = NSMaxRange(characters) >= NSMaxRange(paragraph)
@@ -557,7 +570,7 @@ final class InlineLayoutManager: NSLayoutManager {
         let offset = min(offset(of: picture.image), reach)
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: window).addClip()
-        picture.image.draw(in: target.offsetBy(dx: -offset, dy: 0), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        draw(picture.image, in: target.offsetBy(dx: -offset, dy: 0))
         NSGraphicsContext.restoreGraphicsState()
         guard sideways.bar > 0, reach > 0 else { return }
         let thumb = NSRect(x: window.minX + offset / target.width * window.width, y: window.maxY - sideways.bar,
@@ -566,10 +579,97 @@ final class InlineLayoutManager: NSLayoutManager {
         NSBezierPath(roundedRect: thumb, xRadius: sideways.bar / 2, yRadius: sideways.bar / 2).fill()
     }
 
+    /// A picture this tall or wide, in points, is drawn by the part that is asked for.
+    private static let largePicture: CGFloat = 2048
+
+    /// Draws `image` in `target`. Of a large picture (a table of thousands of points) only the part
+    /// within what is being drawn, with a few points around it: handed whole, a bitmap of 27 million
+    /// pixels took 11 to 22 ms for every strip a scroll uncovered, twice a frame at 120 Hz. The part
+    /// is cut on the bitmap's own pixels and lands where it does in the whole, so strips drawn at
+    /// different times meet without a seam.
+    ///
+    /// A picture kept in bands (`PictureBands`: a table too large for one bitmap) is drawn band by
+    /// band, each from its own sharp bitmap when that is here and from the coarse whole until then;
+    /// the bands that show are asked for, and the text is drawn again when one lands. Never both in
+    /// one place: the pictures are transparent between their letters.
+    private func draw(_ image: NSImage, in target: NSRect) {
+        guard max(target.width, target.height) > Self.largePicture, image.size.width > 0, image.size.height > 0,
+              let clip = NSGraphicsContext.current?.cgContext.boundingBoxOfClipPath, !clip.isNull, !clip.isInfinite else {
+            image.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            return
+        }
+        let wanted = target.intersection(clip.insetBy(dx: -8, dy: -8))
+        guard !wanted.isEmpty else { return }
+        guard let bands = PictureBands.of(image), bands.size.height > 0 else {
+            draw(image, in: target, within: wanted)
+            return
+        }
+        // The picture's points for one of the target's: a picture is drawn at its own size, or fitted to less.
+        let down = bands.size.height / target.height
+        let seen = textContainers.first?.textView.map { target.intersection($0.visibleRect) } ?? wanted
+        if !seen.isEmpty {
+            watch(bands)
+            bands.show(bands.bands(from: (seen.minY - target.minY) * down, to: (seen.maxY - target.minY) * down))
+        }
+        for index in bands.bands(from: (wanted.minY - target.minY) * down, to: (wanted.maxY - target.minY) * down) {
+            let part = bands.rect(of: index)
+            let place = NSRect(x: target.minX, y: target.minY + part.minY / down, width: target.width, height: part.height / down)
+            let within = place.intersection(wanted)
+            guard !within.isEmpty else { continue }
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: within).addClip()
+            if let band = bands.image(at: index) {
+                draw(band, in: place, within: within)
+            } else {
+                draw(image, in: target, within: within)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+
+    /// The part of `image`, which stands in `target`, that `wanted` holds.
+    private func draw(_ image: NSImage, in target: NSRect, within wanted: NSRect) {
+        // In the bitmap's pixels, from its top left corner, as the picture stands in the flipped view.
+        let pixels = image.representations.first.map { NSSize(width: max($0.pixelsWide, 1), height: max($0.pixelsHigh, 1)) } ?? image.size
+        let across = pixels.width / target.width
+        let down = pixels.height / target.height
+        let left = max(0, ((wanted.minX - target.minX) * across).rounded(.down))
+        let right = min(pixels.width, ((wanted.maxX - target.minX) * across).rounded(.up))
+        let top = max(0, ((wanted.minY - target.minY) * down).rounded(.down))
+        let bottom = min(pixels.height, ((wanted.maxY - target.minY) * down).rounded(.up))
+        guard right > left, bottom > top else { return }
+        let part = NSRect(x: target.minX + left / across, y: target.minY + top / down, width: (right - left) / across, height: (bottom - top) / down)
+        // `from` is in the image's points, counted from its bottom.
+        let points = NSSize(width: image.size.width / pixels.width, height: image.size.height / pixels.height)
+        let source = NSRect(x: left * points.width, y: (pixels.height - bottom) * points.height, width: (right - left) * points.width, height: (bottom - top) * points.height)
+        image.draw(in: part, from: source, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+
+    /// The banded pictures this text has drawn: when a band of one of them lands, what shows of the
+    /// text is drawn again.
+    private let watched = NSHashTable<PictureBands>.weakObjects()
+    private var watchesBands = false
+
+    private func watch(_ bands: PictureBands) {
+        watched.add(bands)
+        guard !watchesBands else { return }
+        watchesBands = true
+        NotificationCenter.default.addObserver(self, selector: #selector(bandLanded(_:)), name: PictureBands.landed, object: nil)
+    }
+
+    @objc private func bandLanded(_ notification: Notification) {
+        guard let bands = notification.object as? PictureBands, watched.contains(bands) else { return }
+        for container in textContainers {
+            guard let view = container.textView else { continue }
+            view.setNeedsDisplay(view.visibleRect)
+        }
+    }
+
     /// A picture sits on its anchor glyph, a blank of the picture's size laid out by `ThemedTextView`,
     /// with the picture's baseline on the text's. One whose bitmap is still on its way (a file's,
     /// `LocalPictures`) leaves its room empty.
     override func drawGlyphs(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        guard !hidesText else { return }
         if smoothsFonts {
             super.drawGlyphs(forGlyphRange: glyphsToShow, at: origin)
         } else {
@@ -591,7 +691,7 @@ final class InlineLayoutManager: NSLayoutManager {
             if let sideways = picture.sideways {
                 draw(picture, seenThrough: sideways, at: target)
             } else {
-                picture.image.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                draw(picture.image, in: target)
             }
         }
     }

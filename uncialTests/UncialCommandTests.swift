@@ -90,8 +90,11 @@ import UncialCore
         process.standardInput = input == nil ? FileHandle.nullDevice : source
         try process.run()
         if let input {
-            source.fileHandleForWriting.write(Data(input.utf8))
-            try source.fileHandleForWriting.close()
+            // A command that ends without reading (one that refuses its arguments) leaves the pipe
+            // without a reader: the write must fail then, not end the test host with SIGPIPE.
+            _ = fcntl(source.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            try? source.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+            try? source.fileHandleForWriting.close()
         }
         process.waitUntilExit()
         return Run(status: process.terminationStatus,

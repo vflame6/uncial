@@ -14,7 +14,23 @@ final class DocumentViewModel {
     private(set) var fileURL: URL? {
         didSet { isUntitled = untitled.holds(fileURL) }
     }
-    private(set) var text: String
+    /// The editor's text. Observed by hand: the macro's setter compares the old text with the new
+    /// one before it tells anybody, character by character, as do the three questions below it was
+    /// asked at every keystroke (is it another text, is it unsaved, twice): a millisecond and a half
+    /// of each keystroke at 185,000 characters, and growing with the text.
+    private(set) var text: String {
+        get {
+            access(keyPath: \.text)
+            return storedText
+        }
+        set {
+            withMutation(keyPath: \.text) {
+                storedText = newValue
+                isKnownUnsaved = nil
+            }
+        }
+    }
+    @ObservationIgnored private var storedText: String
     private(set) var body = ""
     private(set) var statistics: DocumentStatistics
     /// The document's headings, for the outline: read when the model starts, so they are there with the
@@ -39,7 +55,23 @@ final class DocumentViewModel {
     var theme: Theme {
         didSet { if theme != oldValue { render() } }
     }
-    var hasUnsavedChanges: Bool { text != diskText }
+    var hasUnsavedChanges: Bool {
+        // Both are read, so that whoever asks hears of a change of either.
+        let text = text
+        let disk = diskText
+        if let known = isKnownUnsaved { return known }
+        let differs = Self.differs(text, disk)
+        isKnownUnsaved = differs
+        return differs
+    }
+    /// The answer to `hasUnsavedChanges` for the text and the disk's text as they are; nil after either changed.
+    @ObservationIgnored private var isKnownUnsaved: Bool?
+
+    /// Whether two texts differ: by their lengths, where those settle it, which is what a keystroke
+    /// changes.
+    nonisolated static func differs(_ one: String, _ other: String) -> Bool {
+        one.utf16.count != other.utf16.count || one != other
+    }
     /// Unsaved edits that nothing will write on its own (a manually saved document, an external
     /// change awaiting its answer, or an automatic save that failed): closing, quitting and
     /// reverting ask first.
@@ -92,7 +124,9 @@ final class DocumentViewModel {
     private var pendingDisk: MarkdownText.Decoded?
 
     /// What we last loaded from or wrote to the file.
-    private var diskText: String
+    private var diskText: String {
+        didSet { isKnownUnsaved = nil }
+    }
     /// The encoding saving writes (`MarkdownText.Decoded.encoding`): the file's own for a legacy
     /// encoding, UTF-8 otherwise or when a typed character does not fit it.
     private(set) var encoding: String.Encoding
@@ -129,7 +163,7 @@ final class DocumentViewModel {
         self.saveDelay = saveDelay
         self.encoding = encoding
         self.isLossy = isLossy
-        text = initialText
+        storedText = initialText
         diskText = initialText
         statistics = DocumentStatistics(text: initialText)
         if starts { start() }
@@ -215,7 +249,7 @@ final class DocumentViewModel {
     /// The editor changed. Re-renders shortly and, when saving is automatic, writes the file once
     /// typing pauses.
     func updateText(_ newText: String) {
-        guard newText != text else { return }
+        guard Self.differs(newText, text) else { return }
         text = newText
         scheduleRender()
         if autosaves, !isUntitled {

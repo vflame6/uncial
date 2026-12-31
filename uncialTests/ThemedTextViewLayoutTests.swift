@@ -115,6 +115,85 @@ import UncialCore
         return lines
     }
 
+    /// The text after a table of 40,000 characters is drawn, and the table hides and shows like any
+    /// other. A block under its picture is glyphs of no width at the end of the line before it, line
+    /// breaks and all, and past some 24,000 of them TextKit left the rest of the text without a layout:
+    /// the view drew neither the table's picture nor anything after it (a report's table of 56,000
+    /// characters, and the rest of the report blank). A long hidden stretch keeps its line breaks, as
+    /// lines of no height.
+    @Test func theTextAfterALongTableIsDrawn() async {
+        let rows = (1...200).map { "| row \($0) | " + String(repeating: "word ", count: 38) + "|" }.joined(separator: "\n")
+        let text = "Before the table.\n\n| Name | Value |\n|---|---|\n" + rows + "\n\nAfter the table, a line of text.\n\nThe last line.\n"
+        let picture = NSImage.filled(with: .blue, size: NSSize(width: 600, height: 900))
+        let editor = EditorWindow(text) { view in
+            view.appearance = NSAppearance(named: .aqua)
+            view.isContinuousSpellCheckingEnabled = false
+            view.diagramRenderer = { _, completion in completion(picture) }
+        }
+        defer { editor.close() }
+        let view = editor.textView
+        #expect(view.resolvedTables.count == 1 && rows.utf16.count > 40_000)
+        let layoutManager = view.layoutManager!
+        /// Whether the view draws anything dark where the line of the character at `location` is.
+        func drawsText(at location: Int) -> Bool {
+            let line = layoutManager.lineFragmentUsedRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: location), effectiveRange: nil)
+            let rect = line.offsetBy(dx: view.textContainerOrigin.x, dy: view.textContainerOrigin.y)
+            guard rect.height > 0, let bitmap = view.bitmapImageRepForCachingDisplay(in: rect) else { return false }
+            view.cacheDisplay(in: rect, to: bitmap)
+            for y in 0..<bitmap.pixelsHigh {
+                for x in 0..<bitmap.pixelsWide {
+                    if let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), color.alphaComponent > 0.5, color.brightnessComponent < 0.5 { return true }
+                }
+            }
+            return false
+        }
+        /// The lines that have a height are where a layout of the whole text has them. (Where the
+        /// hidden lines, which have none, are told apart is TextKit's own bookkeeping, by blocks of
+        /// 8,192 glyphs, and differs with the order things were laid out in.)
+        func expectTheVisibleLinesOfAWholeLayout(_ when: String) {
+            let now = editor.layoutSnapshot().filter { !$0.contains(" h 0.00 ") }
+            let whole = editor.layoutSnapshotMadeAgain().filter { !$0.contains(" h 0.00 ") }
+            #expect(now == whole, "\(when): the lines on screen are not those of a layout of the whole text")
+        }
+        let after = start(of: "After the table", in: text)
+        let table = start(of: "| Name", in: text)
+        #expect(layoutManager.lineFragmentRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: after), effectiveRange: nil).minY >= 900, "the text stands under the picture")
+        #expect(drawsText(at: after))
+        // The caret in the table shows its source, and back out its picture: as a whole pass styles it.
+        for location in [table + 20, after + 5, table + 20_000, 3] {
+            view.setSelectedRange(NSRange(location: location, length: 0))
+            await Task.yield()
+            let edits = StorageEdits.during(view.textStorage!) { view.rehighlight() }
+            #expect(edits.isEmpty, "a pass after moving to \(location) restyled \(edits)")
+            expectTheVisibleLinesOfAWholeLayout("after moving to \(location)")
+            #expect(drawsText(at: after), "with the caret at \(location)")
+        }
+    }
+
+    /// Where the text's lines are is known for the text as it is, at every scroll: a text replaced by
+    /// a shorter one (the file changed on disk) resizes and scrolls the view at once, before any pass,
+    /// and the line at the top was asked of the longer text's lines, out of the new text's range.
+    @Test func theLinesAreTheTextsWhileItIsReplaced() {
+        let long = note(sections: 12)
+        let editor = EditorWindow(long, presentation: .source)
+        defer { editor.close() }
+        let view = editor.textView
+        editor.moveCaret(to: (long as NSString).length)
+        var mismatches = 0
+        var lines: [Double] = []
+        editor.scrollView.contentView.postsBoundsChangedNotifications = true
+        let observer = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: editor.scrollView.contentView, queue: nil) { _ in
+            MainActor.assumeIsolated {
+                if view.lineIndex.length != view.textStorage!.length { mismatches += 1 } else { lines.append(view.visibleTopLine()) }
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        view.replaceText(with: note(sections: 2))
+        #expect(mismatches == 0, "\(mismatches) scrolls found the lines of another text")
+        #expect(lines.allSatisfy { $0 >= 0 && $0 <= Double(view.lineIndex.count) })
+        #expect(view.lineIndex.length == view.textStorage!.length)
+    }
+
     /// ↓ stops on every line, the empty ones and the short ones too, keeps its place across them, and
     /// ends at the text's end; ↑ goes back the same way. The markers hidden at the start of a heading,
     /// a quote or a code block are laid out at the end of the line before, and NSTextView's own ↓ landed

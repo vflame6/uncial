@@ -40,15 +40,18 @@ import UncialCore
     /// stopped every later diagram and formula.
     @Test func aHungCallTimesOutAndTheStageRecovers() async throws {
         let renderer = DiagramWebRenderer()
-        renderer.timeout = .milliseconds(800)
         let warm = MathRequest(tex: "x^2", display: false, theme: .macOS, dark: false, fontSize: 13)
         #expect(await within(15) { await renderer.picture(for: warm) != nil } == true)
         for (index, script) in ["await new Promise(resolve => { window.stageHold = resolve })", "while (true) {}"].enumerated() {
             let start = ContinuousClock.now
+            renderer.timeout = .milliseconds(800)
             #expect(await within(5) { await renderer.finishesOnStage(script) } == false, "\(script)")
             #expect(ContinuousClock.now - start < .seconds(3), "\(script)")
+            // The stage is built anew for the next formula, a process and a page: on a machine busy
+            // with every other suite that takes more than the time a hung call was given here.
+            renderer.timeout = .seconds(20)
             let next = MathRequest(tex: "y^\(index + 2)", display: false, theme: .macOS, dark: false, fontSize: 13)
-            #expect(await within(15) { await renderer.picture(for: next) != nil } == true, "after \(script)")
+            #expect(await within(30) { await renderer.picture(for: next) != nil } == true, "after \(script)")
         }
     }
 
@@ -182,6 +185,127 @@ import UncialCore
         #expect(abs(cut.size.height - whole.size.height - PageTypography.tableScrollbar) < 0.01, "\(cut.size) against \(whole.size)")
         let small = try #require(await renderer.image(for: DiagramRequest(kind: .table, source: "| a | b |\n|---|---|\n| 1 | 2 |", theme: .github, dark: false, scale: 1, width: 300)))
         #expect(small.size.width <= 300 && small.size.height < whole.size.height + 1, "size \(small.size)")
+    }
+
+    /// A picture nobody wants when its turn on the stage comes is not drawn: an editor that asked for
+    /// its tables at one width and then at another had both sets drawn, the first for nothing. One
+    /// that was drawn is kept, and is there at once for the editor that asks again.
+    @Test func skipsAPictureNobodyWantsAndKeepsWhatItDrew() async throws {
+        let renderer = DiagramWebRenderer()
+        let request = DiagramRequest(kind: .table, source: "| a | b |\n|---|---|\n| 1 | 2 |", theme: .github, dark: false, scale: 1, width: 300)
+        #expect(await within(15) { await renderer.image(for: request) { false } == nil } == true)
+        #expect(renderer.cachedImage(for: request) == nil)
+        let drawn = try #require(await within(15) { await renderer.image(for: request) } ?? nil)
+        #expect(renderer.cachedImage(for: request) === drawn)
+    }
+
+    /// A picture comes in the color scheme it was asked in, whatever the one before it was: the view's
+    /// appearance reaches the page a moment after it is set, which the stage waits for (it waited 30 ms
+    /// for every picture instead, which was most of the time a table took).
+    @Test func drawsEachPictureInTheSchemeAskedFor() async throws {
+        let renderer = DiagramWebRenderer()
+        /// The mean brightness of the picture's ink: a formula is text alone, on nothing.
+        func ink(_ picture: MathPicture) throws -> CGFloat {
+            let bitmap = try #require(picture.image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
+            var sum: CGFloat = 0
+            var count: CGFloat = 0
+            for y in 0..<bitmap.pixelsHigh {
+                for x in 0..<bitmap.pixelsWide {
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), color.alphaComponent > 0.5 else { continue }
+                    sum += color.brightnessComponent
+                    count += 1
+                }
+            }
+            return try #require(count > 0 ? sum / count : nil)
+        }
+        for (index, dark) in [false, true, false, true, true, false].enumerated() {
+            let request = MathRequest(tex: "x^{\(index)} + y", display: false, theme: .github, dark: dark, fontSize: 20)
+            let picture = try #require(await within(15) { await renderer.picture(for: request) } ?? nil)
+            let brightness = try ink(picture)
+            #expect(dark ? brightness > 0.6 : brightness < 0.4, "asked \(dark ? "dark" : "light"), the ink's brightness is \(brightness)")
+        }
+    }
+
+    /// A table of thousands of points is no single bitmap: at two pixels a point a report's table of
+    /// 1,400 by 20,000 points was one of 110 million pixels, 440 MB, and then one of 32 million that
+    /// was not sharp. It is a coarse picture of the whole with bands across it, and a band that is
+    /// asked for comes at the pixels a point the picture was asked in.
+    @Test func aHugeTableIsACoarsePictureWithSharpBands() async throws {
+        let renderer = DiagramWebRenderer()
+        let rows = (1...1500).map { "| row \($0) | value |" }.joined(separator: "\n")
+        let request = DiagramRequest(kind: .table, source: "| Name | Value |\n|---|---|\n" + rows, theme: .github, dark: false, scale: 1, width: 1200)
+        let picture = try #require(await within(30) { await renderer.image(for: request) } ?? nil)
+        #expect(picture.size.height > 40_000, "size \(picture.size)")
+        let coarse = try #require(picture.representations.first)
+        #expect(CGFloat(coarse.pixelsWide * coarse.pixelsHigh) <= renderer.coarsePixels * 1.05, "\(coarse.pixelsWide) by \(coarse.pixelsHigh) pixels")
+        let bands = try #require(PictureBands.of(picture))
+        #expect(bands.size == picture.size && bands.count > 1 && CGFloat(bands.count) * bands.height >= picture.size.height)
+        let last = bands.count - 1
+        bands.show(last...last)
+        await eventually(within: 20) { bands.image(at: last) != nil }
+        let band = try #require(bands.image(at: last)?.representations.first)
+        #expect(abs(CGFloat(band.pixelsWide) - picture.size.width * 2) <= 2, "\(band.pixelsWide) pixels across \(picture.size.width) points")
+        #expect(CGFloat(band.pixelsWide * band.pixelsHigh) <= renderer.bandPixels * 1.05)
+        // Asked for and no longer wanted when its turn comes, a band is not drawn.
+        bands.show(0...0)
+        bands.show(last...last)
+        await eventually(within: 20) { bands.image(at: 0) != nil || bands.pending.isEmpty }
+        #expect(bands.image(at: 2) == nil)
+    }
+
+    /// Each band is the part of the table it stands for, cut where the band before it ends: side by
+    /// side they are the picture one bitmap of the whole table is.
+    @Test func theBandsOfATableAreItsPicture() async throws {
+        let source = "| Name | Value |\n|---|---|\n" + (1...60).map { "| row \($0) | value \($0 * 7919 % 1000) and `code` |" }.joined(separator: "\n")
+        let request = DiagramRequest(kind: .table, source: source, theme: .github, dark: false, scale: 1, width: 600, pixels: 1)
+        let whole = try #require(await within(30) { await DiagramWebRenderer().image(for: request) } ?? nil)
+        #expect(PictureBands.of(whole) == nil)
+        let renderer = DiagramWebRenderer()
+        renderer.wholePixels = 50_000
+        renderer.bandPixels = 100_000
+        let coarse = try #require(await within(30) { await renderer.image(for: request) } ?? nil)
+        let bands = try #require(PictureBands.of(coarse))
+        #expect(bands.size == whole.size && bands.count >= 3, "\(bands.count) bands of \(bands.height) points in \(bands.size)")
+        func bitmap(_ image: NSImage) throws -> NSBitmapImageRep {
+            let data = try #require(image.tiffRepresentation)
+            return try #require(NSBitmapImageRep(data: data))
+        }
+        let picture = try bitmap(whole)
+        // The bands one at a time, the last first: each is asked for when only it shows.
+        for index in (0..<bands.count).reversed() {
+            bands.show(index...index)
+            await eventually(within: 20) { bands.image(at: index) != nil }
+            let image = try #require(bands.image(at: index), "band \(index) was not drawn")
+            let band = try bitmap(image)
+            let top = Int(bands.rect(of: index).minY)
+            #expect(band.pixelsWide == picture.pixelsWide && abs(CGFloat(band.pixelsHigh) - bands.rect(of: index).height) <= 1, "band \(index) is \(band.pixelsWide) by \(band.pixelsHigh)")
+            var differing = 0
+            var compared = 0
+            for y in stride(from: 0, to: min(band.pixelsHigh, picture.pixelsHigh - top), by: 3) {
+                for x in stride(from: 0, to: band.pixelsWide, by: 3) {
+                    guard let one = band.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), let other = picture.colorAt(x: x, y: top + y)?.usingColorSpace(.deviceRGB) else { continue }
+                    compared += 1
+                    if abs(one.alphaComponent - other.alphaComponent) > 0.25 || abs(one.brightnessComponent * one.alphaComponent - other.brightnessComponent * other.alphaComponent) > 0.25 { differing += 1 }
+                }
+            }
+            #expect(compared > 1000 && Double(differing) < Double(compared) * 0.01, "band \(index): \(differing) of \(compared) pixels are not the picture's")
+        }
+    }
+
+    /// The room Live Preview keeps for a table whose picture is on its way (`TableRoom`) is as high
+    /// as the picture that lands in it, in every theme and at more than one of the editor's scales,
+    /// for a table whose cells fit their lines: the text below such a table does not move when the
+    /// picture comes. (Whole scales: between them a border's width goes by the screen's pixels.)
+    @Test(arguments: Theme.allCases)
+    func theRoomKeptForATableIsItsPicturesHeight(theme: Theme) async throws {
+        let renderer = DiagramWebRenderer()
+        for (rows, scale) in [(1, 1.0), (4, 1.0), (9, 2.0)] as [(Int, CGFloat)] {
+            let source = "| Name | Value |\n|---|---|\n" + (1...rows).map { "| row \($0) | `code` and **bold** |" }.joined(separator: "\n")
+            let request = DiagramRequest(kind: .table, source: source, theme: theme, dark: false, scale: scale, width: 600)
+            let picture = try #require(await within(15) { await renderer.image(for: request) } ?? nil)
+            let room = try #require(TableRoom.height(of: source, width: 600, typography: theme.typography, scale: scale))
+            #expect(abs(room - picture.size.height) <= 1.5, "\(rows) rows at \(scale): the room is \(room) high, the picture \(picture.size.height)")
+        }
     }
 
     @Test func rasterizesMathForLivePreview() async throws {

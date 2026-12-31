@@ -6,6 +6,7 @@ struct DocumentView: View {
     @State private var mode: EditorMode
     @State private var sync = ScrollSyncController()
     @State private var editorHandle = EditorHandle()
+    @State private var editorNotice = EditorNotice()
     @State private var windowHandle = DocumentWindowHandle()
     @State private var previewFind = PreviewFindController()
     @State private var exporter = DocumentExporter()
@@ -53,7 +54,7 @@ struct DocumentView: View {
                 OutlineView(headings: model.headings, sync: sync) { reveal($0) }
                 Divider()
             }
-            SplitPanes(showsLeading: mode.showsEditor, showsTrailing: mode.showsPreview, ratio: settings.splitRatio) {
+            SplitPanes(showsLeading: mode.showsEditor, showsTrailing: mode.showsPreview, ratio: settings.splitRatio, keepsLeading: true) {
                 editor
             } trailing: {
                 preview
@@ -87,7 +88,7 @@ struct DocumentView: View {
                     .background(.bar)
             }
             if settings.showStatusBar {
-                StatusBarView(mode: mode, statistics: model.statistics, hover: hover)
+                StatusBarView(mode: mode, statistics: model.statistics, hover: hover, notice: mode.showsEditor ? editorNotice : nil)
             }
         }
         .frame(minWidth: (mode == .split ? 600 : 480) + (settings.showOutline ? OutlineView.width + 1 : 0), minHeight: 320)
@@ -139,7 +140,7 @@ struct DocumentView: View {
             previewFind.hide()
             // The pane the pointer was over may be gone, and nothing reports leaving it.
             hover.target = nil
-            sync.panesDidChange(editor: (old.showsEditor, new.showsEditor), preview: (old.showsPreview, new.showsPreview))
+            sync.panesDidChange(editor: (old.showsEditor, new.showsEditor), preview: (old.showsPreview, new.showsPreview), editorLine: editorHandle.topLine)
             updateSync()
             revealRequestedLine()
         }
@@ -220,6 +221,13 @@ struct DocumentView: View {
         }
     }
 
+    /// The look of the editor: the mode's while it shows, and the one it had while it is kept out of
+    /// sight (Read Only), where a new look would be a pass over the text for nobody.
+    private var editorPresentation: EditorPresentation {
+        if mode.showsEditor { editorHandle.presentation = mode.presentation }
+        return editorHandle.presentation
+    }
+
     private var editor: some View {
         MarkdownTextView(
             text: model.text,
@@ -228,7 +236,7 @@ struct DocumentView: View {
             showsLineNumbers: settings.showLineNumbers,
             autoPairing: settings.autoPairing,
             continueLists: settings.continueLists,
-            presentation: mode.presentation,
+            presentation: editorPresentation,
             readableWidth: settings.readableLineWidth,
             baseURL: model.fileURL?.deletingLastPathComponent(),
             loadsRemoteImages: remoteContent,
@@ -238,7 +246,8 @@ struct DocumentView: View {
             handle: editorHandle,
             onChange: { model.updateText($0) },
             onScroll: { sync.editorDidScroll(toLine: $0) },
-            onHoverLink: { hover.target = $0 }
+            onHoverLink: { hover.target = $0 },
+            onTreatment: { if editorNotice.treatment != $0 { editorNotice.treatment = $0 } }
         )
     }
 

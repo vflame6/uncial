@@ -1,7 +1,7 @@
 import AppKit
 import UncialCore
 
-extension NSAttributedString.Key {
+nonisolated extension NSAttributedString.Key {
     /// A `BlockDecoration` drawn by `InlineLayoutManager` behind a paragraph: the bars of the quotes and
     /// the boxes of the callouts around it, and its own box (code), rule or heading divider.
     static let blockDecoration = NSAttributedString.Key("uncialBlockDecoration")
@@ -34,6 +34,12 @@ extension NSAttributedString.Key {
     /// is edited, where an index of the text's positions is that of the text before the edit until the
     /// next styling pass, and a pass sees where they changed.
     static let hiddenMarker = NSAttributedString.Key("uncialHiddenMarker")
+    /// `true` on a hidden line break that stays a line break, in a line of no height: one inside a long
+    /// stretch of hidden text (a big table under its picture). TextKit lays hidden glyphs out at the end
+    /// of the line before them, line breaks and all, and gives up on a line that holds too many: past
+    /// some 24,000 of them, across line breaks, it leaves the rest of the text without a layout, and
+    /// nothing from there on is drawn.
+    static let hiddenBreak = NSAttributedString.Key("uncialHiddenBreak")
     /// A `LineReach` on text that stands above or under its line's baseline (`<sup>`, `<sub>`, a
     /// footnote's number): how far its own line box reaches, which the line grows to hold, as the
     /// page's does.
@@ -48,7 +54,7 @@ extension NSAttributedString.Key {
 
 /// How far the line box of raised or lowered text reaches above the baseline of the line it stands in,
 /// and under it.
-final class LineReach: NSObject {
+nonisolated final class LineReach: NSObject, @unchecked Sendable {
     let above: CGFloat
     let below: CGFloat
 
@@ -75,7 +81,7 @@ final class LineReach: NSObject {
 /// top of that room (`top`: a callout, whose number stands beside its box's upper edge). A code line's
 /// and a revealed line's stand on their text's baseline. The number has its block's weight, as the
 /// page's has (it is the block's `::before`): a heading's is as heavy as the heading.
-final class LineNumber: NSObject {
+nonisolated final class LineNumber: NSObject, @unchecked Sendable {
     enum Place: Equatable {
         case line, top, baseline
     }
@@ -107,7 +113,7 @@ final class LineNumber: NSObject {
 /// Text drawn after a paragraph's last word, a space away: a footnote's ↩, once for every reference
 /// to the footnote, each one after the first with its number raised behind it (↩ ↩²), as the page
 /// has them.
-final class TrailingText: NSObject {
+nonisolated final class TrailingText: NSObject, @unchecked Sendable {
     let text: String
     let font: NSFont
     let color: NSColor
@@ -130,7 +136,7 @@ final class TrailingText: NSObject {
 
 /// A callout's first line: the type it is drawn as, where its content starts from the column's left
 /// edge (the icon sits there) and, when the line names no title, the title to draw after the icon.
-final class CalloutTitle: NSObject {
+nonisolated final class CalloutTitle: NSObject, @unchecked Sendable {
     let type: String
     let x: CGFloat
     let defaultTitle: String?
@@ -163,7 +169,7 @@ final class CalloutTitle: NSObject {
 /// The line box CSS gives a line of a block: `height` is the block's `line-height`, `baseline` how far
 /// under the box's top the text stands (half the leading plus the font's ascent). A line with nothing
 /// to show has no height: a blank line, a line whose text is all markers.
-final class PageLine: NSObject {
+nonisolated final class PageLine: NSObject, @unchecked Sendable {
     let height: CGFloat
     let baseline: CGFloat
 
@@ -191,7 +197,7 @@ final class PageLine: NSObject {
 /// above a heading's divider) and is painted with its decoration, `outside` is the page's margin to
 /// the next block, painted only by the first `shared` levels of the decoration, the quotes and
 /// callouts the next block is in too.
-final class BlockGap: NSObject {
+nonisolated final class BlockGap: NSObject, @unchecked Sendable {
     let inside: CGFloat
     let outside: CGFloat
     let shared: Int
@@ -231,13 +237,13 @@ final class BlockGap: NSObject {
 /// first, each at `x` from the column's left edge (a callout's box also ends `right` short of the
 /// column's right edge); `box` is the paragraph's own: a code block's box, a rule, the divider under
 /// an h1 or h2, the rule over the footnotes.
-final class BlockDecoration: NSObject {
-    enum Level: Equatable {
+nonisolated final class BlockDecoration: NSObject, @unchecked Sendable {
+    enum Level: Hashable {
         case quote(x: CGFloat)
         case callout(type: String, x: CGFloat, right: CGFloat)
     }
 
-    enum Box: Equatable {
+    enum Box: Hashable {
         case none
         case code(x: CGFloat, right: CGFloat)
         case rule(x: CGFloat, right: CGFloat)
@@ -248,30 +254,33 @@ final class BlockDecoration: NSObject {
 
     let levels: [Level]
     let box: Box
+    /// Worked out once: an attributed string asks for the hash of every attribute of every run it is
+    /// given, and this one described `box` as a string each time (a quarter of a keystroke's pass in a
+    /// text with code and quotes).
+    private let hashed: Int
 
     init(levels: [Level], box: Box) {
         self.levels = levels
         self.box = box
+        var hasher = Hasher()
+        hasher.combine(levels)
+        hasher.combine(box)
+        hashed = hasher.finalize()
     }
 
     override func isEqual(_ object: Any?) -> Bool {
         guard let other = object as? BlockDecoration else { return false }
-        return levels == other.levels && box == other.box
+        return other === self || (hashed == other.hashed && levels == other.levels && box == other.box)
     }
 
-    override var hash: Int {
-        var hasher = Hasher()
-        hasher.combine(levels.count)
-        hasher.combine(String(describing: box))
-        return hasher.finalize()
-    }
+    override var hash: Int { hashed }
 }
 
 /// A list item's marker as the page draws it, left of the item's text, which starts `x` from the
 /// column's left edge. A task's checkbox stands for the `[ ]` that is `boxOffset` characters into the line.
 /// The marker is set in the body's font times `scale` (a footnote's number is smaller) and in `color`,
 /// the item's own whatever its first word looks like; nil is the text color.
-final class ListMarker: NSObject {
+nonisolated final class ListMarker: NSObject, @unchecked Sendable {
     enum Kind: Equatable {
         case disc, circle, square
         case number(String)
@@ -311,7 +320,7 @@ final class ListMarker: NSObject {
 }
 
 /// A loaded image and the size it is drawn at under its paragraph.
-final class InlineImage: NSObject {
+nonisolated final class InlineImage: NSObject, @unchecked Sendable {
     let image: NSImage
     let size: NSSize
 
@@ -339,7 +348,7 @@ final class InlineImage: NSObject {
 /// its own; an image, a table and a diagram stand on the baseline, as an `<img>` does on the page.
 /// `isText` marks a picture of text (an emoji for its shortcode, a footnote's number): like a glyph it
 /// takes its width and leaves the line's height alone, and it is never scaled.
-final class MathPicture: NSObject {
+nonisolated final class MathPicture: NSObject, @unchecked Sendable {
     /// What a picture cut larger than its subject stands for in the line (a formula's, taken with a
     /// pixel and more around the formula for ink that overhangs): the subject's own box, by its
     /// extent above the baseline and under it, its width, and how far into the picture it starts.
@@ -443,7 +452,7 @@ final class MathPicture: NSObject {
 /// source presentation's coloring, in a line box of the height their block has on the page, so that
 /// the caret moving through a paragraph moves little else; `InlineLayoutManager` draws a band behind
 /// them. An image stays under its paragraph there. Attribute-only, so undo never sees it.
-struct InlineStyle {
+nonisolated struct InlineStyle {
     /// Room kept between a revealed paragraph's last line and the image drawn under it.
     static let imageGap: CGFloat = 8
     /// Room between the caret's lines and the edges of the band behind them, above and below their
@@ -520,7 +529,10 @@ struct InlineStyle {
 
     /// Fonts with a trait added, for every pass: a document uses a handful, and converting one through
     /// NSFontManager for every bold or italic span was a quarter of a dense document's pass (PERF-2).
-    private static var convertedFonts: [ConvertedFont: NSFont] = [:]
+    nonisolated(unsafe) private static var convertedFonts: [ConvertedFont: NSFont] = [:]
+    /// A pass may be worked out away from the main thread (`ThemedTextView.styleAside`), beside one
+    /// on it: what passes share, these tables, is behind this lock.
+    private static let shared = NSLock()
 
     private struct ConvertedFont: Hashable {
         let font: NSFont
@@ -529,12 +541,21 @@ struct InlineStyle {
 
     private static func font(_ font: NSFont, with trait: NSFontTraitMask) -> NSFont {
         let key = ConvertedFont(font: font, trait: trait.rawValue)
-        if let converted = convertedFonts[key] { return converted }
-        let converted = NSFontManager.shared.convert(font, toHaveTrait: trait)
-        // Text-size and theme changes bring new fonts; a few hundred is far more than a session sees.
-        if convertedFonts.count > 512 { convertedFonts.removeAll() }
-        convertedFonts[key] = converted
-        return converted
+        if let converted = shared.withLock({ convertedFonts[key] }) { return converted }
+        // The font manager is the main thread's. The lock is not held while it is asked: the main
+        // thread may be waiting for that lock.
+        nonisolated(unsafe) var converted = font
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { converted = NSFontManager.shared.convert(font, toHaveTrait: trait) }
+        } else {
+            DispatchQueue.main.sync { converted = NSFontManager.shared.convert(font, toHaveTrait: trait) }
+        }
+        return shared.withLock {
+            // Text-size and theme changes bring new fonts; a few hundred is far more than a session sees.
+            if convertedFonts.count > 512 { convertedFonts.removeAll() }
+            convertedFonts[key] = converted
+            return converted
+        }
     }
 
     /// The width `text` takes laid out in `font`.
@@ -563,14 +584,14 @@ struct InlineStyle {
 
     /// Every pass asks for the same few, and a pass that changes nothing must find the very pictures
     /// that are in the text (`MathPicture` compares its image by identity).
-    private static var textPictures: [TextPictureKey: MathPicture] = [:]
+    nonisolated(unsafe) private static var textPictures: [TextPictureKey: MathPicture] = [:]
 
     /// `text` set in `font` as a picture that stands in a line like a glyph: its width the text's
     /// advance, its baseline `raise` above the line's. `color` nil leaves the text its own (an emoji's).
     /// The font's fallbacks are CoreText's, which WebKit's are too.
     static func textPicture(_ text: String, font: NSFont, color: NSColor? = nil, raise: CGFloat = 0) -> MathPicture {
         let key = TextPictureKey(text: text, font: font, color: color, raise: raise)
-        if let picture = textPictures[key] { return picture }
+        if let picture = shared.withLock({ textPictures[key] }) { return picture }
         var attributes: [NSAttributedString.Key: Any] = [.font: font]
         if let color { attributes[.foregroundColor] = color }
         let string = NSAttributedString(string: text, attributes: attributes)
@@ -584,9 +605,13 @@ struct InlineStyle {
             return true
         }
         let picture = MathPicture(image: image, size: size, baseline: above + raise, isText: true)
-        if textPictures.count > 2048 { textPictures.removeAll() }
-        textPictures[key] = picture
-        return picture
+        return shared.withLock {
+            // Two passes may have made it at once: the first one's is the picture.
+            if let made = textPictures[key] { return made }
+            if textPictures.count > 2048 { textPictures.removeAll() }
+            textPictures[key] = picture
+            return picture
+        }
     }
 
     // MARK: - The pass
@@ -649,18 +674,23 @@ struct InlineStyle {
         let blocks = Self.fencedBlocks(in: tokens, text: text)
         var layout = Layout(self, text: text, facts: facts, revealed: revealed)
         layout.apply(to: storage, in: whole, resolved: &resolved)
-        applyInline(tokens, to: storage, text: text, revealed: revealed)
-        reserveReplacements(tokens, facts: facts, in: storage, revealed: revealed, range: whole, resolved: &resolved)
-        reserveImages(tokens, in: storage, pictures: pictures, revealed: revealed, textWidth: textWidth, resolved: &resolved)
-        reserveDiagrams(blocks, in: storage, pictures: pictures, revealed: revealed, textWidth: textWidth, resolved: &resolved)
-        reserveMath(tokens, blocks: blocks, in: storage, pictures: pictures, revealed: revealed, textWidth: textWidth, resolved: &resolved)
-        // Last: a table's picture stands for everything in it, the pictures and boxes of its cells too.
-        // The front matter is drawn the same way: the page's own folded block.
+        // A table's picture stands for everything in it, and the front matter is drawn the same way,
+        // as the page's own folded block: the pictures are asked for first, and what is inside a table
+        // that has one is not styled at all. (It was, token by token, and then stripped of what a
+        // hidden table must not hold: a third of a keystroke's pass in a report of large tables.)
         var drawn = layout.tables(in: whole)
         if let frontMatter = facts.frontMatter, !facts.frontMatterIsBlank, frontMatter.location < NSMaxRange(whole), NSMaxRange(frontMatter) > whole.location {
             drawn.insert(Array(facts.lines.prefix { $0.isFrontMatter }), at: 0)
         }
-        reserveTables(drawn, facts: facts, in: storage, pictures: pictures, revealed: revealed, textWidth: textWidth, resolved: &resolved)
+        let pictured = tablePictures(of: drawn, in: storage, pictures: pictures, revealed: revealed, textWidth: textWidth)
+        let tables = pictured.filter { !$0.isFrontMatter }.map(\.block)
+        let shown = tables.isEmpty ? tokens : tokens.filter { !Self.holds(tables, $0.range.location) }
+        applyInline(shown, to: storage, text: text, revealed: revealed)
+        reserveReplacements(shown, facts: facts, in: storage, revealed: revealed, range: whole, resolved: &resolved)
+        reserveImages(tokens, in: storage, pictures: pictures, revealed: revealed, textWidth: textWidth, resolved: &resolved)
+        reserveDiagrams(blocks, in: storage, pictures: pictures, revealed: revealed, textWidth: textWidth, resolved: &resolved)
+        reserveMath(shown, blocks: blocks, in: storage, pictures: pictures, revealed: revealed, textWidth: textWidth, resolved: &resolved)
+        reserveTables(pictured, facts: facts, in: storage, pictures: pictures, resolved: &resolved)
         // What the page does not show at all stands for nothing: a picture's anchor and a blank are
         // laid out wherever they are, hidden lines included.
         for range in layout.unseen where range.length > 0 {
@@ -669,6 +699,23 @@ struct InlineStyle {
             }
         }
         return resolved
+    }
+
+    /// Whether one of `blocks`, which are in order and apart, holds `location`.
+    private static func holds(_ blocks: [NSRange], _ location: Int) -> Bool {
+        var low = 0
+        var high = blocks.count - 1
+        while low <= high {
+            let middle = (low + high) / 2
+            if location < blocks[middle].location {
+                high = middle - 1
+            } else if location >= NSMaxRange(blocks[middle]) {
+                low = middle + 1
+            } else {
+                return true
+            }
+        }
+        return false
     }
 
     /// The parts of `whole` outside `range`: where the rendered look goes.
@@ -1006,6 +1053,11 @@ struct InlineStyle {
         private var looks: [Int: Look] = [:]
         /// The lines `apply` wrote of which the page shows nothing.
         private(set) var unseen: [NSRange] = []
+        /// The body's line box, code's font and code's line box: the same for every line of a pass
+        /// (asked of the system for each line, the code font was a visible part of a pass).
+        private let bodyLine: PageLine
+        private let codeFont: NSFont
+        private let codeLine: PageLine
 
         private var lines: [MarkdownHighlighter.SourceLine] { facts.lines }
         private var callouts: [MarkdownHighlighter.CalloutBlock] { facts.callouts }
@@ -1062,6 +1114,10 @@ struct InlineStyle {
             self.text = text
             self.facts = facts
             self.revealed = revealed
+            let style = inline.style
+            bodyLine = style.pageLine(for: style.body, lineHeight: style.typography.lineHeight)
+            codeFont = style.codeFont(within: style.body)
+            codeLine = style.pageLine(for: codeFont, lineHeight: PageTypography.codeLineHeight)
         }
 
         /// The index of the line that holds `location`.
@@ -1210,10 +1266,8 @@ struct InlineStyle {
             let layout = line.layout
             let typography = style.typography
             let around = containers(of: index)
-            var look = Look(page: style.pageLine(for: style.body, lineHeight: typography.lineHeight), indent: around.indent, tail: around.tail, levels: around.levels)
+            var look = Look(page: bodyLine, indent: around.indent, tail: around.tail, levels: around.levels)
             look.margin = layout.marginsAfter.map { CGFloat($0.height(typography)) * scale }
-            let codeFont = style.codeFont(within: style.body)
-            let codeLine = style.pageLine(for: codeFont, lineHeight: PageTypography.codeLineHeight)
             let codePadding = (CGFloat(PageTypography.codeBlockPadding) + (typography.bordersCodeBlocks ? 1 : 0)) * scale
             if line.isFrontMatter {
                 if facts.frontMatterIsBlank {
@@ -1832,7 +1886,7 @@ struct InlineStyle {
                 let around = font(at: token.range.location, in: storage)
                 let small = around.withSize(around.pointSize * CGFloat(PageTypography.footnoteReferenceScale))
                 let shift = style.scriptShift(within: around)
-                let color = EditorStyle.resolved(style.page.accent, isDark: style.isDark)
+                let color = style.resolvedAccent
                 storage.addAttributes([.mathPicture: Self.textPicture(String(number), font: small, color: color, raise: shift),
                                        .lineReach: lineReach(of: small, shift: shift, at: label.location, in: storage)],
                                       range: NSRange(location: label.location, length: 1))
@@ -1956,20 +2010,43 @@ struct InlineStyle {
         }
     }
 
+    /// A table, or the front matter, that is drawn as a picture: its lines' characters, the first of
+    /// its last line, which the picture rides on, the room it has, and the picture.
+    fileprivate struct TablePicture {
+        let block: NSRange
+        let anchor: Int
+        let isFrontMatter: Bool
+        let available: CGFloat
+        let image: NSImage
+    }
+
+    /// The tables of `tables` outside `revealed` whose pictures are ready, each asked for at the width
+    /// its paragraph has (the lines' own look must be in `storage` already).
+    private func tablePictures(of tables: [[MarkdownHighlighter.SourceLine]], in storage: NSTextStorage, pictures: Pictures, revealed: NSRange,
+                               textWidth: CGFloat) -> [TablePicture] {
+        let text = storage.string as NSString
+        return tables.compactMap { table in
+            guard let first = table.first, let last = table.last else { return nil }
+            let start = first.range.location
+            let block = NSRange(location: start, length: NSMaxRange(last.range) - start)
+            guard block.length > 0, NSMaxRange(block) <= text.length, last.range.length > 0, !Self.touches(revealed, block) else { return nil }
+            let available = floor(room(at: start, in: storage, textWidth: textWidth))
+            guard let image = pictures.tables(text.substring(with: block), available), image.size.width > 0, image.size.height > 0 else { return nil }
+            return TablePicture(block: block, anchor: last.range.location, isFrontMatter: first.isFrontMatter, available: available, image: image)
+        }
+    }
+
     /// A table outside `revealed` whose picture is ready is that picture, the page's own table drawn
     /// by WebKit at the width the text has: it rides on the first character of the table's last line,
     /// the rest hides and the other lines collapse.
-    private func reserveTables(_ tables: [[MarkdownHighlighter.SourceLine]], facts: Facts, in storage: NSTextStorage, pictures: Pictures, revealed: NSRange,
-                               textWidth: CGFloat, resolved: inout Resolved) {
+    private func reserveTables(_ tables: [TablePicture], facts: Facts, in storage: NSTextStorage, pictures: Pictures, resolved: inout Resolved) {
         let text = storage.string as NSString
         for table in tables {
-            guard let first = table.first, let last = table.last else { continue }
-            let start = first.range.location
-            let block = NSRange(location: start, length: NSMaxRange(last.range) - start)
-            guard block.length > 0, NSMaxRange(block) <= text.length, last.range.length > 0, !Self.touches(revealed, block) else { continue }
-            let available = floor(room(at: start, in: storage, textWidth: textWidth))
-            guard let image = pictures.tables(text.substring(with: block), available), image.size.width > 0, image.size.height > 0 else { continue }
-            let anchor = last.range.location
+            let block = table.block
+            let start = block.location
+            let anchor = table.anchor
+            let available = table.available
+            let image = table.image
             // Nothing in the table is laid out but the picture: a blank or a picture of a cell would be
             // a glyph of a width among the hidden ones, a line of its own.
             for key in [NSAttributedString.Key.spacer, .mathPicture, .codeBox, .inlineImage] {
@@ -1978,7 +2055,7 @@ struct InlineStyle {
             resolved.images = resolved.images.filter { !NSLocationInRange($0, block) }
             resolved.math = resolved.math.filter { !NSLocationInRange($0.key, block) }
             // The page numbers a table by its first line; the folded front matter has no number.
-            let number = numbersLines && !first.isFrontMatter ? LineNumber(facts.line(at: start) + 1) : nil
+            let number = numbersLines && !table.isFrontMatter ? LineNumber(facts.line(at: start) + 1) : nil
             setPictureLines(NSRange(location: start, length: NSMaxRange(text.paragraphRange(for: NSRange(location: anchor, length: 0))) - start),
                             anchor: anchor, alignment: .left, number: number, in: storage)
             // A table too wide for its room is drawn whole and scrolls sideways in that room, as in its

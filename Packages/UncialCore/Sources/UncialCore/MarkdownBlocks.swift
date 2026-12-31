@@ -202,8 +202,27 @@ public struct MarkdownBlocks: Sendable, Equatable {
 
     /// The lines as cmark counts them: broken at `\n`, `\r\n` (one Character) and `\r` only, not at a
     /// vertical tab, a form feed or U+2028, which `Character.isNewline` also takes.
+    ///
+    /// Read from the text's bytes: splitting it by characters, which this did, took a sixth of the
+    /// time the editor needs to read a text, and it is read at every keystroke.
     public static func lines(of markdown: String) -> [String] {
-        markdown.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }).map(String.init)
+        var text = markdown
+        return text.withUTF8 { bytes in
+            var lines: [String] = []
+            var start = 0
+            var index = 0
+            while index < bytes.count {
+                let byte = bytes[index]
+                if byte == 0x0A || byte == 0x0D {
+                    lines.append(String(decoding: UnsafeBufferPointer(rebasing: bytes[start..<index]), as: UTF8.self))
+                    if byte == 0x0D, index + 1 < bytes.count, bytes[index + 1] == 0x0A { index += 1 }
+                    start = index + 1
+                }
+                index += 1
+            }
+            lines.append(String(decoding: UnsafeBufferPointer(rebasing: bytes[start..<bytes.count]), as: UTF8.self))
+            return lines
+        }
     }
 
     /// cmark's `cmark_parse_reference_inline` (inlines.c) over a paragraph's content, byte for byte.

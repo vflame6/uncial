@@ -14,6 +14,8 @@ struct MarkdownTextView: NSViewRepresentable {
     let autoPairing: Bool
     let continueLists: Bool
     let presentation: EditorPresentation
+    /// How long a text may be for that look and for any (`EditorLimits`).
+    var limits = EditorLimits.standard
     /// Center a readable column in the inline presentation.
     let readableWidth: Bool
     /// The document's directory, for relative link and image destinations.
@@ -33,8 +35,20 @@ struct MarkdownTextView: NSViewRepresentable {
     var onScroll: ((Double) -> Void)?
     /// Called with where the rendered link under the pointer leads (Live Preview), nil when it is over none.
     var onHoverLink: ((String?) -> Void)?
+    /// Called with what the text gets of the look that was asked for, at first and whenever it changes.
+    var onTreatment: ((EditorTreatment) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(onChange: onChange, onScroll: onScroll) }
+
+    /// Whether two strings are one: the same storage, which a string handed on and handed back is.
+    /// Asked of two values that are kept as Swift strings, and never inlined: asked of the text view's
+    /// own string where it is read, an optimized build takes the view's backing store for the object,
+    /// and no copy of it is ever that.
+    @inline(never)
+    static func isSameObject(_ one: String, _ other: String?) -> Bool {
+        guard let other else { return false }
+        return (one as NSString) === (other as NSString)
+    }
 
     /// The editor's views as the app builds them: a `ThemedTextView` (TextKit 1: `NSLayoutManager` gives
     /// the glyph ↔ point ↔ line math the sync needs and the glyph properties the inline presentation
@@ -83,7 +97,10 @@ struct MarkdownTextView: NSViewRepresentable {
         textView.delegate = context.coordinator
         textView.autoPairingEnabled = autoPairing
         textView.continuesLists = continueLists
-        textView.presentation = presentation
+        textView.limits = limits
+        // A text too long for Live Preview has the source look from the start.
+        let shown = limits.presentation(for: presentation, length: (text as NSString).length)
+        textView.presentation = shown
         textView.readableWidth = readableWidth
         textView.baseURL = baseURL
         textView.loadsRemoteImages = loadsRemoteImages
@@ -97,6 +114,16 @@ struct MarkdownTextView: NSViewRepresentable {
         context.coordinator.textView = textView
         context.coordinator.observeScrolling(of: scrollView)
         handle.textView = textView
+        // Live Preview's tables, diagrams and formulas are drawn on the stage: it starts with the view.
+        if shown == .inline, !TestHost.isRunning { DiagramWebRenderer.shared.warmUp(theme: theme) }
+        context.coordinator.report(limits.treatment(of: presentation, length: textView.textStorage?.length ?? 0), to: onTreatment)
+        // The editor has the keys when it comes into its window: new, and when a mode brings it back.
+        textView.onEnterWindow = { [weak textView] in
+            DispatchQueue.main.async {
+                guard let textView else { return }
+                textView.window?.makeFirstResponder(textView)
+            }
+        }
         DispatchQueue.main.async {
             textView.window?.makeFirstResponder(textView)
         }
@@ -118,12 +145,23 @@ struct MarkdownTextView: NSViewRepresentable {
         textView.attachmentDestination = attachmentDestination
         textView.theme = theme
         textView.readableWidth = readableWidth
-        if textView.presentation != presentation {
-            textView.presentation = presentation
+        textView.limits = limits
+        // The text the editor itself just handed over comes back here at every keystroke, and the one
+        // it was last found to hold at every other update (a scroll of the other pane): it is known by
+        // the object it is, without reading both texts through to find them alike.
+        if !Self.isSameObject(text, context.coordinator.lastText) {
+            if textView.plainText != text { textView.replaceText(with: text) }
+            context.coordinator.holds(text)
         }
-        if textView.string != text {
-            textView.replaceText(with: text)
+        // The look the mode asks for, or the one this text can have: it may have grown past Live
+        // Preview's length, or come back under it, by what was just typed.
+        let length = textView.textStorage?.length ?? 0
+        let shown = limits.presentation(for: presentation, length: length)
+        if textView.presentation != shown {
+            textView.presentation = shown
+            if shown == .inline, !TestHost.isRunning { DiagramWebRenderer.shared.warmUp(theme: theme) }
         }
+        context.coordinator.report(limits.treatment(of: presentation, length: length), to: onTreatment)
         if let scrollTarget, scrollTarget.token != context.coordinator.appliedToken {
             context.coordinator.appliedToken = scrollTarget.token
             textView.scroll(toLine: scrollTarget.line - 1)
@@ -134,6 +172,9 @@ struct MarkdownTextView: NSViewRepresentable {
         var onChange: (String) -> Void
         var onScroll: ((Double) -> Void)?
         var appliedToken = 0
+        /// The text the view is known to hold: the one last handed to `onChange`, or the model's as it
+        /// was last compared with the view's.
+        private(set) var lastText: String?
         weak var textView: ThemedTextView?
         private var boundsObserver: NSObjectProtocol?
 
@@ -161,10 +202,28 @@ struct MarkdownTextView: NSViewRepresentable {
             }
         }
 
+        /// The view's text was found to be `text`.
+        func holds(_ text: String) {
+            lastText = text
+        }
+
+        /// What the text was last said to get of its look.
+        private var reported: EditorTreatment?
+
+        /// Says what the text gets of its look, when that is news: in the main thread's next turn,
+        /// out of the view's update this comes from.
+        func report(_ treatment: EditorTreatment, to receiver: ((EditorTreatment) -> Void)?) {
+            guard treatment != reported, let receiver else { return }
+            reported = treatment
+            DispatchQueue.main.async { receiver(treatment) }
+        }
+
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? ThemedTextView else { return }
-            onChange(textView.string)
-            textView.rehighlight()
+            let text = textView.plainText
+            lastText = text
+            onChange(text)
+            textView.textChanged()
         }
     }
 }
@@ -173,7 +232,16 @@ struct MarkdownTextView: NSViewRepresentable {
 /// `presentation`), follows light/dark switches, closes pairs as you type, and converts between
 /// scroll positions and document lines.
 final class ThemedTextView: NSTextView {
-    static let highlightingLimit = 200_000
+    /// How long a text may be to be styled, in each look (`EditorLimits`): a longer one keeps the
+    /// plain look (`keepPlain()`). Reading it, styling it and laying it out, even aside and a stretch
+    /// at a time, is seconds.
+    var limits = EditorLimits.standard
+    private var highlightingLimit: Int { limits.styled(in: presentation) }
+    /// A text longer than this gets no pass on the main thread at all: every one is worked out aside
+    /// (`styleAside()`) and its layout is completed a stretch at a time. Reading, styling and laying
+    /// out 100,000 characters whole is a tenth of a second, which a window that opens or changes its
+    /// look can take; 185,000 were 160 to 210 ms, and a million more than a second.
+    var wholePassLimit = 100_000
 
     /// The TextKit 1 stack the app uses: storage → `InlineLayoutManager` → container → view, with
     /// the view as the layout manager's delegate (glyph hiding) and non-contiguous layout on.
@@ -189,6 +257,7 @@ final class ThemedTextView: NSTextView {
         let textView = ThemedTextView(frame: .zero, textContainer: container)
         layoutManager.delegate = textView
         layoutManager.willDrawPicture = { [weak textView] in textView?.pictures.willDraw($0) }
+        layoutManager.charactersChanged = { [weak textView] in textView?.charactersChanged(whole: $0) }
         textView.pictures.onLoad = { [weak textView] in
             guard let textView else { return }
             textView.setNeedsDisplay(textView.visibleRect)
@@ -217,7 +286,11 @@ final class ThemedTextView: NSTextView {
     private func updateLineNumberRuler() {
         guard let scrollView = enclosingScrollView else { return }
         let visible = showsLineNumbers && presentation != .inline
-        if scrollView.rulersVisible != visible { scrollView.rulersVisible = visible }
+        if scrollView.rulersVisible != visible {
+            scrollView.rulersVisible = visible
+            // A ruler out of sight is not kept up to date.
+            if visible { lineNumberView?.invalidate() }
+        }
     }
 
     /// The inline presentation's styling for the current look.
@@ -232,7 +305,158 @@ final class ThemedTextView: NSTextView {
     private var isRehighlighting = false
     /// Set while `replaceText(with:)` swaps the string; its own pass settles the reveal.
     private var isReplacingText = false
-    private(set) var lineIndex = LineIndex(text: "")
+    /// Where the text's lines start. A pass brings it; from a change of the text until then it is
+    /// read from the text when first asked for. (It used to be the last pass's until the next one: a
+    /// text replaced by a shorter one resizes and scrolls the view before that pass, the scroll asks
+    /// for the line at the top, and a line of the longer text is out of the shorter one's range, which
+    /// the text system answers with an exception.)
+    private(set) var lineIndex: LineIndex {
+        get {
+            if lineIndexIsStale {
+                lineIndexStore = LineIndex(text: plainText)
+                lineIndexIsStale = false
+            }
+            return lineIndexStore
+        }
+        set {
+            lineIndexStore = newValue
+            lineIndexIsStale = false
+        }
+    }
+    private var lineIndexStore = LineIndex(text: "")
+    private var lineIndexIsStale = false
+    /// Counts the changes of the text's characters; `styledEdits` is the count the text had when it
+    /// was last styled: what the view knows of the text (`reading`, `markers`) is of the text as it
+    /// is while the two agree. (The texts themselves were compared for that, at every caret move.)
+    private var characterEdits = 0
+    private var styledEdits = -1
+
+    private func charactersChanged(whole: Bool) {
+        characterEdits += 1
+        lineIndexIsStale = true
+        if whole { isUnstyled = true }
+    }
+
+    /// Set when another text was put in place of the whole text, until a pass has styled it. Its
+    /// characters have the attributes of the first character of the text before (a heading's marker:
+    /// all of it hidden), and what the view knows of the text counts in the one that is gone. A short
+    /// text is styled before anything of that shows; a long one waits for its pass (`forgetLook()`).
+    private var isUnstyled = false
+
+    /// Gives a text that was put in whole the plain look, and forgets what was known of the text
+    /// before, until the pass that is on its way aside is in.
+    private func forgetLook() {
+        // (The same text in another look is read as it was.)
+        if currentReading == nil { reading = nil }
+        makePlain()
+        if presentation == .inline { hideUntilStyled() }
+    }
+
+    /// The plain look for all of the text, and nothing known of it but its characters.
+    private func makePlain() {
+        guard let textStorage else { return }
+        markers = .empty
+        revealed = NSRange(location: 0, length: 0)
+        resolvedImages = []
+        resolvedDiagrams = []
+        resolvedTables = []
+        resolvedMath = [:]
+        resolvedHidden = []
+        literalBlocks = []
+        styledLength = textStorage.length
+        typedEdit = nil
+        if textStorage.length > 0 {
+            textStorage.beginEditing()
+            textStorage.setAttributes(style.baseAttributes, range: NSRange(location: 0, length: textStorage.length))
+            textStorage.endEditing()
+        }
+        typingAttributes = style.baseAttributes
+    }
+
+    /// Set while a text too long to style has the plain look and nothing else: `keepPlain()` then
+    /// has nothing to do.
+    private var isPlain = false
+
+    /// A text too long to style (`limits`) is plain, and nothing is worked out for it. It is given
+    /// the plain look once (when it is put in, when it grows past the limit, when the style or the
+    /// look asked for changes) and then stays as it is, but for what was just typed, which is given
+    /// that look's own attributes. Such a text used to get a whole pass on the main thread at every
+    /// keystroke, to find nothing to change: a copy of the text, the starts of its lines and a second
+    /// text storage to compare with, 62 ms a keystroke at five million characters, when a text short
+    /// enough to be styled took 12.
+    private func keepPlain() {
+        guard let textStorage else { return }
+        // A pass on its way is of a text that was short enough.
+        endAside()
+        // What was typed gets the very attributes of the rest: the first character typed on a new
+        // line comes with the default paragraph style, which the text view adds and the storage then
+        // spreads over the paragraph, the same look in another dictionary. (Not what an input method
+        // is still composing, which is marked by its attributes.)
+        if isPlain, !isUnstyled, !hasMarkedText(), textStorage.editedMask.isEmpty, let edit = typedEdit, edit.isOne, edit.inserted > 0,
+           edit.location + edit.inserted <= textStorage.length {
+            textStorage.beginEditing()
+            textStorage.setAttributes(style.baseAttributes, range: NSRange(location: edit.location, length: edit.inserted))
+            textStorage.endEditing()
+        }
+        typedEdit = nil
+        styledLength = textStorage.length
+        _ = (layoutManager as? InlineLayoutManager)?.takeEditedRange()
+        if isUnstyled || !isPlain {
+            reading = nil
+            readAside = nil
+            makePlain()
+            isUnstyled = false
+            isPlain = true
+            awaitsWidth = false
+            showText()
+        }
+        lineNumberView?.invalidate()
+    }
+
+    /// How long a long text may stay out of sight while its look is worked out: after that it shows
+    /// as it is, plain.
+    static let longestBlank: TimeInterval = 0.7
+
+    /// In Live Preview a long text is not drawn until its look is in: the plain text first, and then
+    /// the same text as a page a fraction of a second later, is every line moving at once. (In the
+    /// source look only the colors come later, and the text shows at once.)
+    private func hideUntilStyled() {
+        guard let layoutManager = layoutManager as? InlineLayoutManager, !layoutManager.hidesText else { return }
+        layoutManager.hidesText = true
+        setNeedsDisplay(visibleRect)
+        perform(#selector(showText), with: nil, afterDelay: Self.longestBlank)
+    }
+
+    @objc private func showText() {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(showText), object: nil)
+        guard let layoutManager = layoutManager as? InlineLayoutManager, layoutManager.hidesText else { return }
+        layoutManager.hidesText = false
+        setNeedsDisplay(visibleRect)
+    }
+
+    /// Whether the text is kept out of sight until its look is in, for tests.
+    var hidesText: Bool { (layoutManager as? InlineLayoutManager)?.hidesText ?? false }
+
+    /// What the text was read as, when it is this text's still.
+    private var currentReading: Reading? { styledEdits == characterEdits ? reading : nil }
+
+    /// The text as a string of Swift's own, copied out of the text storage in one piece. `string` is
+    /// the storage behind a bridge: it costs nothing to take and much to read, and two of them are
+    /// told apart character by character through that bridge (35 ms for a million characters, which
+    /// the model, the observation of it and SwiftUI each did at every keystroke). This one takes a
+    /// millisecond for a million characters, and two of them compare as memory does.
+    var plainText: String {
+        if let copy = plainTextCopy, copy.edits == characterEdits { return copy.text }
+        guard let storage = textStorage?.mutableString, storage.length > 0 else { return "" }
+        var units = [unichar](repeating: 0, count: storage.length)
+        storage.getCharacters(&units, range: NSRange(location: 0, length: storage.length))
+        let text = String(decoding: units, as: UTF16.self)
+        plainTextCopy = (characterEdits, text)
+        return text
+    }
+    /// The copy last made, for as long as the text is the same: after a keystroke the model asks for
+    /// it and then the pass does.
+    private var plainTextCopy: (edits: Int, text: String)?
     private var lineNumberView: LineNumberRulerView? { enclosingScrollView?.verticalRulerView as? LineNumberRulerView }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -245,10 +469,17 @@ final class ThemedTextView: NSTextView {
         // NSTextView registers its own drag types on the way into a window; ours must be there too.
         registerForDraggedTypes(readablePasteboardTypes)
         applyStyle()
+        if window != nil { onEnterWindow?() }
     }
+
+    /// Called when the view has come into a window: the first time, and again when a pane that was
+    /// kept out of sight shows (`SplitPanes`).
+    var onEnterWindow: (() -> Void)?
 
     private func applyStyle() {
         let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        // A style is its theme, its appearance and its size.
+        let isSameStyle = style.theme == theme && style.isDark == isDark && style.size == fontSize
         style = EditorStyle(theme: theme, isDark: isDark, size: fontSize)
         backgroundColor = style.background
         insertionPointColor = style.foreground
@@ -263,6 +494,15 @@ final class ThemedTextView: NSTextView {
             layoutManager.revealPadding = InlineStyle.revealPadding * style.scale
             layoutManager.calloutColors = Dictionary(uniqueKeysWithValues: Callouts.Role.allCases.map { ($0, style.calloutColor(for: $0)) })
         }
+        // The view moving into its window and the system reporting its appearance come here with the
+        // style the text has already: a pass would find nothing to change, and takes its time to find
+        // that (two of them, 30 to 50 ms each, while a window of 85,000 characters opened).
+        if isSameStyle, currentReading != nil { return }
+        // Nor one more for a look that is on its way aside already.
+        if isSameStyle, isStyledAside { return }
+        // A long text in another theme, appearance or size has nothing of the old one while its look
+        // is worked out aside: dark letters stood on the dark page for that moment.
+        if !isSameStyle { isUnstyled = true }
         rehighlight()
     }
 
@@ -295,54 +535,402 @@ final class ThemedTextView: NSTextView {
     /// view scrolled thousands of points, and the document's height was a fraction of the real one.
     func rehighlight() {
         guard let textStorage, !isRehighlighting else { return }
+        guard textStorage.length <= highlightingLimit else {
+            keepPlain()
+            return
+        }
+        if textStorage.length > wholePassLimit {
+            if isUnstyled { forgetLook() }
+            styleAside()
+            return
+        }
         passes += 1
         isRehighlighting = true
         defer { isRehighlighting = false }
-        let text = string
-        let length = textStorage.length
-        let reading = read(text, length: length)
-        let target = NSTextStorage(string: text, attributes: style.baseAttributes)
+        awaitsWidth = false
+        // What is being worked out aside is of a text or a look that this pass replaces.
+        endAside()
+        if let styled = Self.styled(passInput(), pictures: livePictures) { adopt(styled) }
+    }
+
+    /// What a pass reads besides its pictures: the text, and the look it is to have.
+    nonisolated struct PassInput: @unchecked Sendable {
+        let text: String
+        let length: Int
+        /// What the text was read as before, taken again when the text is the same.
+        let previous: Reading?
+        let presentation: EditorPresentation
+        let style: EditorStyle
+        let numbersLines: Bool
+        let codeForeground: NSColor
+        let selection: NSRange
+        let textWidth: CGFloat
+        /// A text longer than this is not read: it stays plain.
+        var limit = Int.max
+
+        /// The same pass, of a text that was read as `reading` already.
+        func read(as reading: Reading) -> PassInput {
+            PassInput(text: text, length: length, previous: reading, presentation: presentation, style: style, numbersLines: numbersLines,
+                      codeForeground: codeForeground, selection: selection, textWidth: textWidth, limit: limit)
+        }
+    }
+
+    /// Where a pass gets the pictures it sets into the text (`InlineStyle.apply`).
+    nonisolated struct PictureSource {
+        var images: (String) -> NSImage?
+        var loadedImages: (String) -> NSImage?
+        var diagrams: (String) -> NSImage?
+        var tables: (String, CGFloat) -> NSImage?
+        var scrollsSideways: (NSImage) -> Bool
+        var math: (String, Bool) -> MathPicture?
+    }
+
+    /// What a pass makes of a text, before any of it is in the text view: the look on a copy, what
+    /// the text was read as, what got a picture, what hides and what is revealed.
+    nonisolated struct Styled: @unchecked Sendable {
+        let target: NSTextStorage
+        let reading: Reading?
+        let lineIndex: LineIndex
+        let found: InlineStyle.Resolved
+        let markers: MarkerIndex
+        let reveal: NSRange
+    }
+
+    private func passInput() -> PassInput {
+        // What this very text was read as: by the pass that styled it, or by one that was given up
+        // after reading it (the pass a window opens with, before the text has its width).
+        let previous = currentReading ?? (readAside?.edits == characterEdits ? readAside?.reading : nil)
+        return PassInput(text: plainText, length: textStorage?.length ?? 0, previous: previous, presentation: presentation, style: style, numbersLines: showsLineNumbers,
+                         codeForeground: codeForeground, selection: selectedRange(), textWidth: textWidth, limit: highlightingLimit)
+    }
+
+    /// What a pass worked out aside read the text as before it was given up, and the count of the
+    /// text's changes it was read at: the next pass of the same text does not read it again.
+    private var readAside: (edits: Int, reading: Reading)?
+
+    /// The view's own pictures: what is here, and what is not is asked for and comes later.
+    private var livePictures: PictureSource {
+        PictureSource(images: { self.image(for: $0) }, loadedImages: { self.loadedImage(for: $0) }, diagrams: { self.image(forDiagram: $0) },
+                      tables: { self.image(forTable: $0, width: $1) }, scrollsSideways: { self.wideTables.contains($0) },
+                      math: { self.picture(forMath: $0, display: $1) })
+    }
+
+    /// The pass itself, on a copy of the text and with nothing of the view's in hand: the same on the
+    /// main thread and away from it.
+    ///
+    /// `isCurrent` is asked once the text is read, the first half of the work: a pass that is no
+    /// longer wanted (the text changed again) ends there, with nil.
+    nonisolated static func styled(_ input: PassInput, pictures: PictureSource, isCurrent: () -> Bool = { true }, onRead: (Reading) -> Void = { _ in }) -> Styled? {
+        let (reading, lineIndex) = read(input.text, length: input.length, previous: input.previous, limit: input.limit)
+        if let reading { onRead(reading) }
+        guard isCurrent() else { return nil }
+        let target = NSTextStorage(string: input.text, attributes: input.style.baseAttributes)
         var found = InlineStyle.Resolved()
-        var foundMarkers = MarkerIndex.empty
+        var markers = MarkerIndex.empty
         var reveal = NSRange(location: 0, length: 0)
         if let reading {
             target.beginEditing()
-            switch presentation {
+            switch input.presentation {
             case .source:
-                for span in MarkdownHighlighter.spans(from: reading.tokens) where NSMaxRange(span.range) <= length {
-                    target.addAttributes(style.attributes(for: span.kind), range: span.range)
+                for span in MarkdownHighlighter.spans(from: reading.tokens) where NSMaxRange(span.range) <= input.length {
+                    target.addAttributes(input.style.attributes(for: span.kind), range: span.range)
                 }
             case .inline:
                 // A diagram or formula the caret is in stays source, so the reveal is settled first, from the new tokens.
-                reveal = reading.blocks.revealedRange(for: selectedRange(), in: reading.text)
-                found = inlineStyle.apply(reading.tokens, facts: reading.facts, to: target, images: { self.image(for: $0) },
-                                                        loadedImages: { self.loadedImage(for: $0) }, diagrams: { self.image(forDiagram: $0) },
-                                                        tables: { self.image(forTable: $0, width: $1) }, scrollsSideways: { self.wideTables.contains($0) },
-                                                        math: { self.picture(forMath: $0, display: $1) }, revealed: reveal, textWidth: textWidth)
-                foundMarkers = MarkerIndex(tokens: reading.tokens, resolvedImages: found.images, resolvedDiagrams: found.diagrams,
-                                           resolvedMath: found.math, calloutBlocks: reading.wholes, alsoHidden: found.hidden)
+                reveal = reading.blocks.revealedRange(for: input.selection, in: reading.text)
+                found = InlineStyle(style: input.style, numbersLines: input.numbersLines)
+                    .apply(reading.tokens, facts: reading.facts, to: target, images: pictures.images, loadedImages: pictures.loadedImages,
+                           diagrams: pictures.diagrams, tables: pictures.tables, scrollsSideways: pictures.scrollsSideways, math: pictures.math,
+                           revealed: reveal, textWidth: input.textWidth)
+                markers = MarkerIndex(tokens: reading.tokens, resolvedImages: found.images, resolvedDiagrams: found.diagrams,
+                                      resolvedMath: found.math, calloutBlocks: reading.wholes, alsoHidden: found.hidden)
             }
-            CodeSyntaxStyle.apply(reading.tokens, to: target, style: style, foreground: codeForeground)
-            Self.markGlyphs(of: foundMarkers, revealed: reveal, in: target)
+            CodeSyntaxStyle.apply(reading.tokens, to: target, style: input.style, foreground: input.codeForeground)
+            markGlyphs(of: markers, revealed: reveal, in: target)
             target.endEditing()
         }
-        let changed = AttributeDifference.lines(of: textStorage, differingFrom: target, lines: lineIndex)
+        return Styled(target: target, reading: reading, lineIndex: lineIndex, found: found, markers: markers, reveal: reveal)
+    }
+
+    /// Gives the text the look a pass worked out, where it differs from the look it has.
+    private func adopt(_ styled: Styled) {
+        guard let textStorage else { return }
+        let changed = AttributeDifference.lines(of: textStorage, differingFrom: styled.target, lines: styled.lineIndex)
         // What an edit changed TextKit has laid out again already, from the edit on.
         let edited = (layoutManager as? InlineLayoutManager)?.takeEditedRange()
         // Before the text changes: the glyphs made for it read these.
-        markers = foundMarkers
-        revealed = reveal
-        resolvedImages = found.images
-        resolvedDiagrams = found.diagrams
-        resolvedTables = found.tables
-        resolvedMath = found.math
-        resolvedHidden = found.hidden
-        literalBlocks = reading?.literalBlocks ?? []
-        adopt(target, in: changed)
+        reading = styled.reading
+        lineIndex = styled.lineIndex
+        markers = styled.markers
+        revealed = styled.reveal
+        resolvedImages = styled.found.images
+        resolvedDiagrams = styled.found.diagrams
+        resolvedTables = styled.found.tables
+        resolvedMath = styled.found.math
+        resolvedHidden = styled.found.hidden
+        literalBlocks = styled.reading?.literalBlocks ?? []
+        styledEdits = characterEdits
+        styledLength = textStorage.length
+        typedEdit = nil
+        isUnstyled = false
+        isPlain = false
+        readAside = nil
+        showText()
+        adopt(styled.target, in: changed)
         typingAttributes = style.baseAttributes
         invalidate(Self.joined(changed + [edited ?? NSRange(location: 0, length: 0)]))
         completeLayout()
         lineNumberView?.invalidate()
+    }
+
+    // MARK: Styling aside
+
+    /// A text longer than this is styled away from the main thread after an edit: reading it and
+    /// working its look out, whole, is the cost of a pass, and at every keystroke it was the cost of
+    /// the keystroke (47 ms for 185,000 characters of prose, 110 with a formula on most lines). A
+    /// shorter text is styled at once, as it takes a few milliseconds.
+    var asideMinimum = 30_000
+    /// How many passes worked out aside were taken into the text, for tests.
+    private(set) var asidePasses = 0
+    /// Set from an edit whose look is on its way until it is in the text, or a whole pass ran. What
+    /// the view knows of the text meanwhile (`reading`, `markers`, the pictures' places) counts in the
+    /// text before the edit: whoever needs them first has the pass run at once (`rehighlight()`).
+    private(set) var isStyledAside = false
+    /// Counts the edits styled aside and the whole passes: a pass worked out aside is the text's
+    /// look only if neither came after it was started.
+    private var passGeneration = 0
+    /// The text's length when it was last styled or an edit was last taken in.
+    private var styledLength = 0
+    /// What the user changed since the text was last styled, as `shouldChangeText` heard it: where,
+    /// how many characters went and how many came. Nil for none, and for what cannot be told as one
+    /// stretch (several ranges at once), which gets a whole pass.
+    private var typedEdit: (location: Int, removed: Int, inserted: Int, isOne: Bool)?
+
+    /// A pass to work out aside, and what it is of.
+    nonisolated private struct AsideWork: @unchecked Sendable {
+        let input: PassInput
+        let pictures: PictureSnapshot
+        let generation: Int
+        /// The count of the text's changes the pass was started at.
+        let edits: Int
+    }
+
+    /// Says to a pass under way that it is no longer wanted.
+    nonisolated private final class AsideToken: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        var isCancelled: Bool { lock.withLock { cancelled } }
+
+        func cancel() {
+            lock.withLock { cancelled = true }
+        }
+    }
+
+    /// The newest pass not started yet (one runs at a time, and a newer one takes an older one's
+    /// place here), and the one that runs.
+    private var asideWaiting: AsideWork?
+    private var asideRunning: AsideToken?
+
+    /// Set while a character is put in another's place with that one's look (a task's box that is
+    /// clicked: its `x` is as hidden as the blank was): what is typed takes its line's look instead.
+    private var keepsReplacedLook = false
+
+    /// Notes one change of the text for `textChanged()`.
+    private func noteEdit(in range: NSRange, replacementLength: Int) {
+        if let edit = typedEdit {
+            // A second change before the text was styled: one stretch still, if they touch.
+            let end = edit.location + edit.inserted
+            guard edit.isOne, range.location >= edit.location, NSMaxRange(range) <= end else {
+                typedEdit = (0, 0, 0, false)
+                return
+            }
+            typedEdit = (edit.location, edit.removed, edit.inserted - range.length + replacementLength, true)
+        } else {
+            typedEdit = (range.location, range.length, replacementLength, true)
+        }
+    }
+
+    /// The text changed under the user's hands (the editor's `textDidChange`). A short text is styled
+    /// at once. In a long one what was typed takes the look of the text around it, and the pass is
+    /// worked out aside and taken in when it is done (`adoptAside`), unless the text changed again:
+    /// the keystroke costs what TextKit needs for it, whatever the text's length.
+    func textChanged() {
+        // (A text put in whole, pasted over all of the one before, is styled as a new one.)
+        guard let textStorage, let layoutManager = layoutManager as? InlineLayoutManager,
+              textStorage.length > asideMinimum, textStorage.length <= highlightingLimit,
+              !isRehighlighting, !isReplacingText, !isUnstyled, textStorage.editedMask.isEmpty else {
+            rehighlight()
+            return
+        }
+        // A text too long for a pass on the main thread is styled aside whatever was done to it.
+        let isLong = textStorage.length > wholePassLimit
+        guard reading != nil || isLong, let edit = typedEdit, edit.isOne, styledLength + edit.inserted - edit.removed == textStorage.length,
+              edit.location + edit.inserted <= textStorage.length else {
+            rehighlight()
+            return
+        }
+        if presentation == .inline {
+            // In Live Preview only what is typed into the revealed lines: their look is the source's,
+            // whatever is typed, and the rest of the text keeps the look it has. An edit elsewhere (a
+            // checkbox clicked, a line joined to the one above) changes what is rendered: at once.
+            // (The lines end with their line break: what is typed after it is the next line's, but
+            // for the text's last line, which may have none.)
+            let end = edit.location + edit.removed
+            let isInside = revealed.length > 0 && edit.location >= revealed.location
+                && (end < NSMaxRange(revealed) || (end == NSMaxRange(revealed) && end == styledLength))
+            guard isInside || isLong else {
+                rehighlight()
+                return
+            }
+            revealed = Self.moved(revealed, byEditAt: edit.location, removing: edit.removed, inserting: edit.inserted)
+        }
+        let typed = NSRange(location: edit.location, length: edit.inserted)
+        let relaid = layoutManager.takeEditedRange()
+        typedEdit = nil
+        styledLength = textStorage.length
+        literalBlocks = literalBlocks.map { Self.moved($0, byEditAt: edit.location, removing: edit.removed, inserting: edit.inserted) }
+        if !keepsReplacedLook { inherit(typed) }
+        typingAttributes = style.baseAttributes
+        invalidate(Self.joined([typed, relaid ?? NSRange(location: 0, length: 0)]))
+        completeLayout()
+        lineNumberView?.invalidate()
+        styleAside()
+    }
+
+    /// Has a pass worked out aside for the text and the look as they are, in place of any that is
+    /// on its way.
+    private func styleAside() {
+        isStyledAside = true
+        passGeneration += 1
+        asideRunning?.cancel()
+        asideWaiting = AsideWork(input: passInput(), pictures: PictureSnapshot(of: self), generation: passGeneration, edits: characterEdits)
+        runAside()
+    }
+
+    /// `range` of the text before an edit, in the text after it: moved when the edit is before it,
+    /// grown or shrunk when it is inside.
+    nonisolated private static func moved(_ range: NSRange, byEditAt location: Int, removing removed: Int, inserting inserted: Int) -> NSRange {
+        let delta = inserted - removed
+        if location + removed <= range.location { return NSRange(location: range.location + delta, length: range.length) }
+        if location >= NSMaxRange(range) { return range }
+        let start = min(range.location, location)
+        let end = max(NSMaxRange(range), location + removed) + delta
+        return NSRange(location: start, length: max(0, end - start))
+    }
+
+    /// What a character typed into a line takes from the character beside it until a pass says what
+    /// it is: the line's own (its box, its paragraph's style, its number) and the font and color, so
+    /// that the line neither jumps nor changes its hand for the moment.
+    private static let inheritedLook: [NSAttributedString.Key] = [.font, .foregroundColor, .paragraphStyle, .pageLine, .lineNumber, .strikethroughStyle]
+
+    /// Gives what was just typed the look of the text it was typed into.
+    private func inherit(_ typed: NSRange) {
+        guard let textStorage, typed.length > 0, NSMaxRange(typed) <= textStorage.length else { return }
+        let text = textStorage.mutableString
+        // The character before, in the same line, or else the one after.
+        var neighbor: Int?
+        if typed.location > 0, !Self.isLineBreak(text.character(at: typed.location - 1)) {
+            neighbor = typed.location - 1
+        } else if NSMaxRange(typed) < textStorage.length {
+            neighbor = NSMaxRange(typed)
+        }
+        var look = style.baseAttributes
+        if let neighbor {
+            let beside = textStorage.attributes(at: neighbor, effectiveRange: nil)
+            for key in Self.inheritedLook {
+                if let value = beside[key] { look[key] = value }
+            }
+        }
+        textStorage.beginEditing()
+        textStorage.setAttributes(look, range: typed)
+        textStorage.endEditing()
+    }
+
+    /// Starts the newest pass that waits, when none runs.
+    private func runAside() {
+        guard asideRunning == nil, let work = asideWaiting else { return }
+        asideWaiting = nil
+        let token = AsideToken()
+        asideRunning = token
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var read: Reading?
+            let styled = Self.styled(work.input, pictures: work.pictures.source, isCurrent: { !token.isCancelled }, onRead: { read = $0 })
+            let reading = styled == nil ? read : nil
+            await self?.finishAside(styled, read: reading, of: work, token: token)
+        }
+    }
+
+    /// A pass worked out aside is done, or was given up: it is taken in if it is still the text's,
+    /// and the next one that waits starts, with what a pass given up had read of the same text.
+    private func finishAside(_ styled: Styled?, read: Reading?, of work: AsideWork, token: AsideToken) {
+        if asideRunning === token { asideRunning = nil }
+        if let read, work.edits == characterEdits, currentReading == nil {
+            readAside = (characterEdits, read)
+            if let waiting = asideWaiting, waiting.edits == characterEdits, waiting.input.previous == nil {
+                asideWaiting = AsideWork(input: waiting.input.read(as: read), pictures: waiting.pictures, generation: waiting.generation, edits: waiting.edits)
+            }
+        }
+        if let styled, work.generation == passGeneration {
+            if work.edits == characterEdits {
+                adoptAside(styled, pictures: work.pictures)
+            } else {
+                // The characters changed and nobody said so (no `textDidChange` came): the pass is of
+                // another text, whatever its length, and this one gets its own.
+                styleAside()
+                return
+            }
+        }
+        runAside()
+    }
+
+    /// Takes in a pass worked out aside: the look where it differs, what the text was read as, and
+    /// then what the pass could not have: the pictures that came since it started, and the caret's
+    /// lines, if the caret moved on.
+    private func adoptAside(_ styled: Styled, pictures: PictureSnapshot) {
+        guard let textStorage, isStyledAside, !isRehighlighting, textStorage.editedMask.isEmpty else { return }
+        guard styled.target.length == textStorage.length else {
+            // Not this text's after all, whatever the count says: the text is styled again.
+            rehighlight()
+            return
+        }
+        isStyledAside = false
+        asidePasses += 1
+        isRehighlighting = true
+        adopt(styled)
+        isRehighlighting = false
+        // What the pass found no picture for is asked for now; a picture that is here after all
+        // (it landed meanwhile) has its block styled again, as one that lands does. The rooms the
+        // pass made are the view's from here on, for the tables that still have nothing.
+        for (request, room) in pictures.madeRooms where rooms[request] == nil && diagramCache[request] == nil && latestDiagrams[DiagramLook(request)] == nil {
+            keep(room, for: request)
+        }
+        for asked in pictures.askedDiagrams where blockImage(asked.request).map(ObjectIdentifier.init) != asked.given {
+            landedDiagrams.insert(asked.request)
+        }
+        // A room no picture was asked for after all (the table is drawn already) is not kept.
+        for request in pictures.madeRooms.keys where !pendingDiagrams.contains(request) {
+            forgetRoom(for: request)
+        }
+        for request in pictures.askedMath where mathPicture(for: request) != nil {
+            landedMath.insert(request)
+        }
+        for destination in pictures.askedImages where image(for: destination) != nil {
+            landedImages.insert(destination)
+        }
+        for destination in pictures.askedLoadedImages where loadedImage(for: destination) != nil {
+            landedImages.insert(destination)
+        }
+        if !(landedDiagrams.isEmpty && landedMath.isEmpty && landedImages.isEmpty) { scheduleRestyle() }
+        updateReveal()
+    }
+
+    /// Ends what is styled aside: a whole pass is about to say what the text looks like.
+    private func endAside() {
+        passGeneration += 1
+        isStyledAside = false
+        asideWaiting = nil
+        asideRunning?.cancel()
     }
 
     /// The color of fenced code no token colors: the page's in Live Preview, the editor's own otherwise.
@@ -353,8 +941,10 @@ final class ThemedTextView: NSTextView {
     /// What a pass reads from the text; kept while the text stays the same, so that a pass after a
     /// picture landed, the width changed or the caret moved does not read it again (tokenizing is
     /// more than half of a pass).
-    private struct Reading {
+    nonisolated struct Reading: @unchecked Sendable {
         let text: NSString
+        /// Where the text's lines start.
+        let lineIndex: LineIndex
         let tokens: [MarkdownHighlighter.Token]
         /// What the styling knows of the whole text: its lines as the page lays them out, its callouts.
         let facts: InlineStyle.Facts
@@ -366,33 +956,35 @@ final class ThemedTextView: NSTextView {
         let blocks: MarkerIndex
         /// Fenced code as `CodeSyntaxStyle` pairs it, a fence with the next fence, in order.
         let codeBlocks: [NSRange]
+        /// What a table's picture stands for, as `InlineStyle` asks for it: every table, and the front matter.
+        let tables: [NSRange]
     }
 
     private var reading: Reading?
 
-    /// The reading of `text`, nil above the highlighting limit; `lineIndex` follows the text here.
-    private func read(_ text: String, length: Int) -> Reading? {
-        guard length <= Self.highlightingLimit else {
-            reading = nil
-            lineIndex = LineIndex(text: text)
-            return nil
-        }
-        if let reading, reading.text.isEqual(to: text) { return reading }
-        lineIndex = LineIndex(text: text)
+    /// What `text` is read as, nil above `limit`, and where its lines start. `previous` is taken
+    /// again when it is this text's.
+    nonisolated private static func read(_ text: String, length: Int, previous: Reading?, limit: Int) -> (Reading?, LineIndex) {
+        guard length <= limit else { return (nil, LineIndex(text: text)) }
+        if let previous, previous.text.isEqual(to: text) { return (previous, previous.lineIndex) }
+        let lineIndex = LineIndex(text: text)
         let (tokens, lines) = MarkdownHighlighter.read(text)
         let source = text as NSString
         let facts = InlineStyle.Facts(tokens: tokens, lines: lines, text: source)
         // The front matter too: the page's folded block stands for all of it.
-        let wholes = facts.callouts.map(\.range) + Self.tables(in: lines) + facts.joined + [facts.frontMatter].compactMap { $0 }
-        let fresh = Reading(text: source, tokens: tokens, facts: facts, wholes: wholes, literalBlocks: MarkdownHighlighter.literalBlocks(in: tokens),
-                            blocks: MarkerIndex(tokens: tokens, calloutBlocks: wholes), codeBlocks: Self.codeBlocks(in: tokens))
-        reading = fresh
-        return fresh
+        let tables = tables(in: lines)
+        let wholes = facts.callouts.map(\.range) + tables + facts.joined + [facts.frontMatter].compactMap { $0 }
+        // The front matter's picture is asked for by its lines, the first to the last.
+        let frontMatter = lines.prefix { $0.isFrontMatter }
+        let drawn = frontMatter.first.map { [NSRange(location: $0.range.location, length: NSMaxRange(frontMatter.last?.range ?? $0.range) - $0.range.location)] } ?? []
+        let fresh = Reading(text: source, lineIndex: lineIndex, tokens: tokens, facts: facts, wholes: wholes, literalBlocks: MarkdownHighlighter.literalBlocks(in: tokens),
+                            blocks: MarkerIndex(tokens: tokens, calloutBlocks: wholes), codeBlocks: codeBlocks(in: tokens), tables: drawn + tables)
+        return (fresh, lineIndex)
     }
 
     /// Every table of the lines, from its first line's start to its last line's end: a table reveals
     /// as a whole, since its picture stands for all of it.
-    private static func tables(in lines: [MarkdownHighlighter.SourceLine]) -> [NSRange] {
+    nonisolated private static func tables(in lines: [MarkdownHighlighter.SourceLine]) -> [NSRange] {
         var tables: [NSRange] = []
         var start: Int?
         var end = 0
@@ -420,7 +1012,7 @@ final class ThemedTextView: NSTextView {
 
     /// Every fenced code block from its opening fence to its closing one, or to its last line of code
     /// when it is not closed.
-    private static func codeBlocks(in tokens: [MarkdownHighlighter.Token]) -> [NSRange] {
+    nonisolated private static func codeBlocks(in tokens: [MarkdownHighlighter.Token]) -> [NSRange] {
         var blocks: [NSRange] = []
         var start: Int?
         var end = 0
@@ -458,27 +1050,55 @@ final class ThemedTextView: NSTextView {
     /// for a text that was edited and not styled yet: TextKit makes glyphs and lines again as soon as a
     /// character changes, before `textDidChange`, and `markers` and `revealed` then still count in the
     /// text before the edit.
-    private static func markGlyphs(of markers: MarkerIndex, revealed: NSRange, in storage: NSTextStorage) {
+    nonisolated private static func markGlyphs(of markers: MarkerIndex, revealed: NSRange, in storage: NSTextStorage) {
         let length = storage.length
+        let text = storage.string as NSString
         for hidden in markers.hidden where NSMaxRange(hidden) <= length {
             for part in InlineStyle.complement(of: revealed, in: hidden) where part.length > 0 {
                 storage.addAttribute(.hiddenMarker, value: true, range: part)
+                guard part.length >= longHiddenRun else { continue }
+                // The lines of a long hidden stretch are lines of their own, without height.
+                var rest = part
+                while rest.length > 0 {
+                    let lineBreak = text.rangeOfCharacter(from: .newlines, options: [], range: rest)
+                    guard lineBreak.location != NSNotFound else { break }
+                    storage.addAttribute(.hiddenBreak, value: true, range: lineBreak)
+                    rest = NSRange(location: NSMaxRange(lineBreak), length: NSMaxRange(part) - NSMaxRange(lineBreak))
+                }
             }
         }
     }
+
+    /// A hidden stretch of this many characters or more keeps its line breaks (`.hiddenBreak`): a table
+    /// of 56,000 characters under its picture was 53,000 glyphs of no width at the end of the line
+    /// before it, TextKit stopped at 24,576 of them, and neither the table nor anything after it was
+    /// drawn. Shorter stretches, nearly all there are, stay in the line before them as they were.
+    nonisolated static let longHiddenRun = 4096
 
     /// More changed stretches than this are taken as one: each is an edit of its own to the storage.
     private static let separateEdits = 64
 
     /// Gives the text `target`'s attributes over `ranges`, each stretch as an edit of its own, so that
     /// the layout manager lays those out again and nothing between them.
+    ///
+    /// A run's attributes go from one text to the other as the dictionary they are in the first.
+    /// Enumerated in Swift, each was made a dictionary of Swift's and then one of the text's again:
+    /// a hundred milliseconds for the first look of a million characters, on the main thread.
     private func adopt(_ target: NSAttributedString, in ranges: [NSRange]) {
         guard let textStorage, let first = ranges.first, let last = ranges.last else { return }
         let edits = ranges.count > Self.separateEdits ? [NSUnionRange(first, last)] : ranges
+        let source = target as CFAttributedString
+        let text = textStorage as CFMutableAttributedString
         for range in edits {
             textStorage.beginEditing()
-            target.enumerateAttributes(in: range, options: .longestEffectiveRangeNotRequired) { attributes, run, _ in
-                textStorage.setAttributes(attributes, range: run)
+            var index = range.location
+            let end = NSMaxRange(range)
+            while index < end {
+                var run = CFRange()
+                guard let attributes = CFAttributedStringGetAttributes(source, index, &run) else { break }
+                let stop = min(end, run.location + run.length)
+                CFAttributedStringSetAttributes(text, CFRange(location: index, length: stop - index), attributes, true)
+                index = stop
             }
             textStorage.endEditing()
         }
@@ -493,8 +1113,16 @@ final class ThemedTextView: NSTextView {
     /// hidden, it left the paragraph before as it was with those markers. So a stretch starts a
     /// paragraph early, further back while that one begins with a hidden marker, and ends after the
     /// hidden markers that follow it.
+    ///
+    /// More stretches than `separateEdits` are one, as they were one edit (`adopt(_:in:)`): told of
+    /// each by itself, the layout manager took a second over the ten thousand colored lines of a
+    /// million characters that changed from one look to the other.
     private func invalidate(_ ranges: [NSRange]) {
         guard let layoutManager, let textStorage else { return }
+        var ranges = ranges
+        if ranges.count > Self.separateEdits, let first = ranges.first, let last = ranges.last {
+            ranges = [NSUnionRange(first, last)]
+        }
         let text = textStorage.mutableString
         func isHidden(_ index: Int, _ run: NSRangePointer? = nil) -> Bool {
             textStorage.attribute(.hiddenMarker, at: index, effectiveRange: run) != nil
@@ -552,8 +1180,33 @@ final class ThemedTextView: NSTextView {
         defer {
             if let line = lineToScrollTo { scroll(toLine: line) }
         }
-        guard textStorage.length <= Self.highlightingLimit, textContainer.size.width >= Self.narrowestLayout else { return }
+        guard textStorage.length <= highlightingLimit, textContainer.size.width >= Self.narrowestLayout else { return }
+        guard textStorage.length <= wholePassLimit else {
+            layOutNextStretch()
+            return
+        }
         layoutManager.ensureLayout(for: textContainer)
+    }
+
+    /// How many characters of a long text are laid out in one turn of the main thread.
+    var layoutStretch = 40_000
+
+    /// Lays out the next stretch of a long text that has none, and comes back for the one after it:
+    /// all of a million characters at once is half a second in which the window takes nothing. Until
+    /// the last stretch is done the text's height and the places below are TextKit's guesses, as they
+    /// are for good in a view that never asks. (The text view keeps the lines it shows in their place
+    /// as the text above them gets its real height: `aLineScrolledToIsKeptWhileALongTextIsLaidOut`.)
+    @objc private func layOutNextStretch() {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(layOutNextStretch), object: nil)
+        guard let layoutManager, let textStorage, !inLiveResize else { return }
+        let length = textStorage.length
+        let start = layoutManager.firstUnlaidCharacterIndex()
+        guard start < length else { return }
+        layoutManager.ensureLayout(forCharacterRange: NSRange(location: start, length: min(layoutStretch, length - start)))
+        // No further: a stretch TextKit will not lay out is not asked for again and again.
+        if layoutManager.firstUnlaidCharacterIndex() > start {
+            perform(#selector(layOutNextStretch), with: nil, afterDelay: 0)
+        }
     }
 
     /// How long the width has to stay the same before the text is laid out whole again.
@@ -579,6 +1232,9 @@ final class ThemedTextView: NSTextView {
             (layoutManager as? InlineLayoutManager)?.smoothsFonts = !(presentation == .inline && style.typography.isAntialiased)
             updateLineNumberRuler()
             updateInsets()
+            // A long text is styled aside, and meanwhile wears nothing of the other look: its markers
+            // hidden or not as that look had them, in the glyphs of this one.
+            isUnstyled = true
             rehighlight()
         }
     }
@@ -651,12 +1307,12 @@ final class ThemedTextView: NSTextView {
     private var resolvedHidden: [NSRange] = []
     private var diagramCache: [DiagramRequest: NSImage?] = [:]
     private var pendingDiagrams: Set<DiagramRequest> = []
-    /// Draws one diagram to a bitmap and calls back on the main thread; tests inject their own.
-    var diagramRenderer: (DiagramRequest, @escaping (NSImage?) -> Void) -> Void = { request, completion in
-        Task { @MainActor in
-            completion(await DiagramWebRenderer.shared.image(for: request))
-        }
-    }
+    /// The request last made for each diagram and table: an earlier one, for a width the text no longer
+    /// has, is given up when its turn on the stage comes.
+    private var wantedDiagrams: [DiagramLook: DiagramRequest] = [:]
+    /// Draws one diagram to a bitmap and calls back on the main thread: tests set their own, and nil
+    /// is the app's stage (`DiagramWebRenderer`), which also answers at once with what it has drawn before.
+    var diagramRenderer: ((DiagramRequest, @escaping (NSImage?) -> Void) -> Void)?
     /// The formulas drawn as pictures: token or block start → the character that stands for the picture.
     private(set) var resolvedMath: [Int: Int] = [:]
     private var mathCache: [MathRequest: MathPicture?] = [:]
@@ -669,6 +1325,13 @@ final class ThemedTextView: NSTextView {
         }
     }
     private var layoutWidth: CGFloat = 0
+    /// A pass asked for no diagram or table because the text had no width yet: the pass at the first
+    /// width asks.
+    private var awaitsWidth = false
+    /// Whether the text has a width to draw pictures for. SwiftUI builds the view at none and sizes it
+    /// after: asked for then, every table was drawn for 40 points first, the least there is, and those
+    /// pictures stood in the text, a few words wide, until the ones for the real width had their turn.
+    private var hasWidth: Bool { (textContainer?.size.width ?? 0) >= Self.narrowestLayout }
     /// Set while a new width is taken in: the pass that re-fits the pictures leaves the layout to
     /// `scheduleLayoutCompletion()`.
     private var isSettingWidth = false
@@ -689,11 +1352,21 @@ final class ThemedTextView: NSTextView {
     /// `textDidChange`'s pass follows anyway.
     private func updateReveal(stillSelecting: Bool = false) {
         guard presentation == .inline, !stillSelecting, !isRehighlighting, !isReplacingText, let textStorage,
-              textStorage.editedMask.isEmpty, textStorage.length <= Self.highlightingLimit else { return }
+              textStorage.editedMask.isEmpty, textStorage.length <= highlightingLimit else { return }
+        if isStyledAside {
+            // The look of an edit is on its way, and `markers` count in the text before it. Within
+            // the lines that are revealed (the caret after a typed character) nothing moves; a caret
+            // that left them has its lines revealed now, by the pass at once.
+            let selection = selectedRange()
+            if selection.location >= revealed.location, NSMaxRange(selection) <= NSMaxRange(revealed) { return }
+            // (In a text too long for that, when the pass on its way is in: `adoptAside`.)
+            if textStorage.length <= wholePassLimit { rehighlight() }
+            return
+        }
         let next = markers.revealedRange(for: selectedRange(), in: currentText)
         guard next != revealed else { return }
         // The reading describes the text before an edit that has not reached `textDidChange` yet.
-        guard let reading, reading.text.isEqual(currentText) else {
+        guard let reading = currentReading else {
             rehighlight()
             return
         }
@@ -705,11 +1378,19 @@ final class ThemedTextView: NSTextView {
     /// the layout says and the view stays where it is. The look is the one a whole pass gives
     /// (`ThemedTextViewLayoutTests.movingTheCaretStylesLikeAWholePass`).
     private func moveReveal(to next: NSRange, reading: Reading) {
-        guard let textStorage else { return }
-        isRehighlighting = true
-        defer { isRehighlighting = false }
         let ranges = Self.joined([styledLines(around: revealed, reading: reading), styledLines(around: next, reading: reading)])
         revealed = next
+        restyle(ranges, reading: reading)
+    }
+
+    /// Styles `ranges` again and nothing else: whole lines with every block they hold a line of
+    /// (`styledLines(around:)`), each reset to the base look and given the look a whole pass gives
+    /// it, from the tokens that start in it. For a caret that moved, and for pictures that landed.
+    private func restyle(_ ranges: [NSRange], reading: Reading) {
+        guard let textStorage, !ranges.isEmpty else { return }
+        isRehighlighting = true
+        defer { isRehighlighting = false }
+        let next = revealed
         var found = InlineStyle.Resolved(images: resolvedImages, diagrams: resolvedDiagrams, tables: resolvedTables, math: resolvedMath, hidden: resolvedHidden)
         let inline = inlineStyle
         for range in ranges {
@@ -869,10 +1550,10 @@ final class ThemedTextView: NSTextView {
 
     /// Diagram pictures are drawn for text widths in steps of this many points, so a resize asks
     /// for few of them; `InlineStyle.reserveDiagrams` scales a picture down to the text width.
-    static let diagramWidthStep: CGFloat = 32
+    nonisolated static let diagramWidthStep: CGFloat = 32
 
     /// A diagram in one look, whatever the width.
-    private struct DiagramLook: Hashable {
+    nonisolated struct DiagramLook: Hashable, Sendable {
         let kind: DiagramRequest.Kind
         let source: String
         let theme: Theme
@@ -896,48 +1577,309 @@ final class ThemedTextView: NSTextView {
     private let wideTables = NSHashTable<NSImage>.weakObjects()
 
     /// A diagram's picture in the current look, once `diagramRenderer` has drawn it; the first call
-    /// starts the drawing and re-renders the text when it lands (one pass however many land
-    /// together). Meanwhile, and during a live resize, the picture drawn for another width stands
-    /// in. Every outcome is cached, misses too, one width per diagram.
+    /// starts the drawing, and the diagram is styled again when it lands. Meanwhile, and during a live
+    /// resize, the picture drawn for another width stands in. Every outcome is cached, misses too, one
+    /// width per diagram.
     func image(forDiagram source: String) -> NSImage? {
-        let width = max(Self.diagramWidthStep, (textWidth / Self.diagramWidthStep).rounded(.down) * Self.diagramWidthStep)
-        return blockImage(DiagramRequest(source: source, theme: theme, dark: style.isDark, scale: style.scale, width: width))
+        blockImage(pictureLook.diagramRequest(source))
+    }
+
+    /// What the stage's pictures are asked in: the theme, the appearance, the text's scale and width,
+    /// the pixels a point has. A pass worked out aside asks with the same words (`PictureSnapshot`).
+    nonisolated struct PictureLook: Sendable {
+        let theme: Theme
+        let dark: Bool
+        let scale: CGFloat
+        let pixels: CGFloat
+        /// The body's size in points, a formula's font size.
+        let fontSize: CGFloat
+        let textWidth: CGFloat
+
+        func diagramRequest(_ source: String) -> DiagramRequest {
+            let step = ThemedTextView.diagramWidthStep
+            return DiagramRequest(source: source, theme: theme, dark: dark, scale: scale, width: max(step, (textWidth / step).rounded(.down) * step), pixels: pixels)
+        }
+
+        func tableRequest(_ source: String, width: CGFloat) -> DiagramRequest {
+            // The source is cut from the text view's UTF-16 and is the key the picture is kept under: as a
+            // string of Swift's own it is hashed and compared at a fraction of the cost, at every pass.
+            var source = source
+            source.makeContiguousUTF8()
+            return DiagramRequest(kind: .table, source: source, theme: theme, dark: dark, scale: scale, width: max(40, width.rounded(.down)), pixels: pixels)
+        }
+
+        func mathRequest(_ tex: String, display: Bool) -> MathRequest {
+            MathRequest(tex: tex, display: display, theme: theme, dark: dark, fontSize: fontSize)
+        }
+    }
+
+    private var pictureLook: PictureLook {
+        PictureLook(theme: theme, dark: style.isDark, scale: style.scale, pixels: pictureDensity, fontSize: style.body.pointSize, textWidth: textWidth)
     }
 
     /// A table's picture, the page's own table drawn at `width`, the room its paragraph has: a table
     /// wraps its cells to the width it gets, so the picture is drawn for that very width, and while a
     /// new one is on its way the last one stands in.
     func image(forTable source: String, width: CGFloat) -> NSImage? {
-        blockImage(DiagramRequest(kind: .table, source: source, theme: theme, dark: style.isDark, scale: style.scale, width: max(40, width.rounded(.down))))
+        blockImage(pictureLook.tableRequest(source, width: width))
+    }
+
+    /// The pixels a point has on the sharpest screen there is: what the stage's pictures are drawn
+    /// with, as `LocalPictures` decodes for it.
+    private var pictureDensity: CGFloat {
+        max(1, NSScreen.screens.map(\.backingScaleFactor).max() ?? 2)
     }
 
     private func blockImage(_ request: DiagramRequest) -> NSImage? {
         if let cached = diagramCache[request] { return cached }
         let look = DiagramLook(request)
         let latest = latestDiagrams[look]
+        guard hasWidth else {
+            awaitsWidth = true
+            return latest
+        }
         if inLiveResize, latest != nil { return latest }
-        guard !pendingDiagrams.contains(request) else { return latest }
+        guard !pendingDiagrams.contains(request) else { return latest ?? rooms[request] }
+        // Drawn before, for an editor that is gone (another mode's, another window's): here at once.
+        if diagramRenderer == nil, let drawn = DiagramWebRenderer.shared.cachedImage(for: request) {
+            take(drawn, for: request)
+            return drawn
+        }
         pendingDiagrams.insert(request)
-        diagramRenderer(request) { [weak self] image in
+        wantedDiagrams[look] = request
+        queuedDiagrams.append(request)
+        waitingDiagrams.insert(request)
+        // A renderer that answers before it returns has its picture used by the pass that asks.
+        let outer = asking
+        asking = request
+        drawQueued()
+        asking = outer
+        if let drawn = diagramCache[request] { return drawn }
+        // Nothing stands in for a table that was never drawn: its room does.
+        return latest ?? (pendingDiagrams.contains(request) ? room(for: request) : nil)
+    }
+
+    /// The diagrams and tables asked for and not handed to the renderer yet, in the order they were
+    /// asked in, the text's; `waitingDiagrams` says which of them still wait (one drawn out of its
+    /// turn stays in the list and is passed over).
+    private var queuedDiagrams: [DiagramRequest] = []
+    private var waitingDiagrams: Set<DiagramRequest> = []
+    /// Those the renderer is drawing.
+    private var drawingDiagrams: Set<DiagramRequest> = []
+    /// The request whose renderer is being called by the pass that asks for it.
+    private var asking: DiagramRequest?
+    /// How many pictures the renderer is given at a time: nil is three for the app's stage and all of
+    /// them for a renderer of the tests'. The stage draws one after another in the order it is asked,
+    /// so what it has not been handed yet can still go first: the tables that show.
+    var picturesAtATime: Int?
+
+    /// Hands the renderer the next requests that wait, as many as it takes at a time: first those
+    /// whose room shows in the view now, from the top, then the others in the text's order. A text
+    /// of hundreds of tables has its pictures drawn for seconds, and one scrolled to the middle of
+    /// it waited for every table above.
+    private func drawQueued() {
+        let limit = picturesAtATime ?? (diagramRenderer == nil ? 3 : Int.max)
+        while drawingDiagrams.count < limit, let request = nextQueued() {
+            draw(request)
+        }
+    }
+
+    private func nextQueued() -> DiagramRequest? {
+        if let shown = shownRoom(), waitingDiagrams.remove(shown) != nil { return shown }
+        while let request = queuedDiagrams.first {
+            queuedDiagrams.removeFirst()
+            guard waitingDiagrams.remove(request) != nil else { continue }
+            // Given up for a newer request (another width) before its turn came.
+            guard wantedDiagrams[DiagramLook(request)] == request else {
+                pendingDiagrams.remove(request)
+                forgetRoom(for: request)
+                continue
+            }
+            return request
+        }
+        return nil
+    }
+
+    /// The topmost request that waits and whose room is in the part of the text that shows.
+    private func shownRoom() -> DiagramRequest? {
+        guard !rooms.isEmpty, presentation == .inline, let layoutManager, let textContainer, let textStorage,
+              textStorage.editedMask.isEmpty, textStorage.length > 0 else { return nil }
+        let origin = textContainerOrigin
+        let glyphs = layoutManager.glyphRange(forBoundingRectWithoutAdditionalLayout: visibleRect.offsetBy(dx: -origin.x, dy: -origin.y), in: textContainer)
+        let characters = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        guard characters.length > 0, NSMaxRange(characters) <= textStorage.length else { return nil }
+        var found: DiagramRequest?
+        textStorage.enumerateAttribute(.mathPicture, in: characters, options: []) { value, _, stop in
+            guard let picture = value as? MathPicture, let request = roomRequests[ObjectIdentifier(picture.image)], waitingDiagrams.contains(request) else { return }
+            found = request
+            stop.pointee = true
+        }
+        return found
+    }
+
+    private func draw(_ request: DiagramRequest) {
+        let look = DiagramLook(request)
+        drawingDiagrams.insert(request)
+        let landed: (NSImage?) -> Void = { [weak self] image in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.drawingDiagrams.remove(request)
                 self.pendingDiagrams.remove(request)
-                self.diagramCache = self.diagramCache.filter { DiagramLook($0.key) != look }
-                self.diagramCache[request] = .some(image)
-                if let image {
-                    if request.kind == .table, image.size.width > request.width + 0.5 { self.wideTables.add(image) }
-                    // A table drawn anew, for another width, stays where the last picture of it was scrolled to.
-                    if let last = self.latestDiagrams[look] { (self.layoutManager as? InlineLayoutManager)?.keepOffset(of: last, for: image) }
-                    self.latestDiagrams[look] = image
-                }
-                if image != nil, self.presentation == .inline {
-                    self.scheduleRehighlight()
+                let hadRoom = self.forgetRoom(for: request)
+                defer { self.drawQueued() }
+                // Given up for a newer request: nothing was drawn, and nothing is known of this one.
+                guard image != nil || self.wantedDiagrams[look] == request else { return }
+                self.take(image, for: request)
+                // A table that cannot be drawn gives its room up for its source.
+                if image != nil || hadRoom, self.presentation == .inline, self.asking != request {
+                    self.landedDiagrams.insert(request)
+                    self.scheduleRestyle()
                 }
             }
         }
-        // A renderer that answered before it returned has its picture used at once.
-        if let drawn = diagramCache[request] { return drawn }
-        return latest
+        if let diagramRenderer {
+            diagramRenderer(request, landed)
+        } else {
+            Task { @MainActor [weak self] in
+                landed(await DiagramWebRenderer.shared.image(for: request) { self?.wantedDiagrams[look] == request })
+            }
+        }
+    }
+
+    /// The room kept for each table whose picture is on its way and that has none to stand in: a
+    /// picture of nothing, as large as the table is reckoned to be (`TableRoom`). The table's source
+    /// used to show until its picture landed, and the text below moved by the difference; now the
+    /// room is there from the pass that asks, and the picture takes its place.
+    private var rooms: [DiagramRequest: NSImage] = [:]
+    private var roomRequests: [ObjectIdentifier: DiagramRequest] = [:]
+
+    /// Whether `image` is the room of a table whose picture is on its way, for tests.
+    func isRoom(_ image: NSImage) -> Bool {
+        roomRequests[ObjectIdentifier(image)] != nil
+    }
+
+    private func room(for request: DiagramRequest) -> NSImage? {
+        if let room = rooms[request] { return room }
+        guard let room = Self.room(for: request) else { return nil }
+        keep(room, for: request)
+        return room
+    }
+
+    private func keep(_ room: NSImage, for request: DiagramRequest) {
+        rooms[request] = room
+        roomRequests[ObjectIdentifier(room)] = request
+    }
+
+    /// Gives up the room kept for `request`; whether there was one.
+    @discardableResult
+    private func forgetRoom(for request: DiagramRequest) -> Bool {
+        guard let room = rooms.removeValue(forKey: request) else { return false }
+        roomRequests.removeValue(forKey: ObjectIdentifier(room))
+        return true
+    }
+
+    /// A picture of nothing in the size the table of `request` is reckoned to take; nil for a diagram
+    /// and for the front matter, whose lines are hidden while its picture is on its way.
+    nonisolated static func room(for request: DiagramRequest) -> NSImage? {
+        guard request.kind == .table,
+              let height = TableRoom.height(of: request.source, width: request.width, typography: request.theme.typography, scale: request.scale) else { return nil }
+        return NSImage(size: NSSize(width: request.width, height: height.rounded(.up)))
+    }
+
+    /// Keeps what was drawn for `request`, a miss too, in place of the picture for any other width.
+    private func take(_ image: NSImage?, for request: DiagramRequest) {
+        let look = DiagramLook(request)
+        diagramCache = diagramCache.filter { DiagramLook($0.key) != look }
+        diagramCache[request] = .some(image)
+        guard let image else { return }
+        if request.kind == .table, image.size.width > request.width + 0.5 { wideTables.add(image) }
+        // A table drawn anew, for another width, stays where the last picture of it was scrolled to.
+        if let last = latestDiagrams[look] { (layoutManager as? InlineLayoutManager)?.keepOffset(of: last, for: image) }
+        latestDiagrams[look] = image
+    }
+
+    /// The pictures the view has at one moment, for a pass worked out away from it. What is here is
+    /// used as the view would use it; what is not is noted, and asked for when the pass is in the
+    /// text (`adoptAside`): the view's own asking starts drawings and loads, on the main thread.
+    nonisolated final class PictureSnapshot: @unchecked Sendable {
+        private let look: PictureLook
+        private let images: [String: NSImage?]
+        private let diagrams: [DiagramRequest: NSImage?]
+        private let latest: [DiagramLook: NSImage]
+        private let wide: Set<ObjectIdentifier>
+        private let math: [MathRequest: MathPicture?]
+        private let inLiveResize: Bool
+        private let hasWidth: Bool
+        private let lock = NSLock()
+        private var asked: (diagrams: [(request: DiagramRequest, given: ObjectIdentifier?)], math: [MathRequest], images: [String], loaded: [String]) = ([], [], [], [])
+        /// The rooms the view keeps for tables on their way, and those made here for the tables this
+        /// pass is the first to ask for.
+        private var rooms: [DiagramRequest: NSImage]
+        private var made: [DiagramRequest: NSImage] = [:]
+
+        @MainActor init(of view: ThemedTextView) {
+            look = view.pictureLook
+            images = view.imageCache
+            diagrams = view.diagramCache
+            latest = view.latestDiagrams
+            wide = Set(view.wideTables.allObjects.map(ObjectIdentifier.init))
+            math = view.mathCache
+            inLiveResize = view.inLiveResize
+            hasWidth = view.hasWidth
+            rooms = view.rooms
+        }
+
+        /// The rooms made for this pass: the view keeps them for the pictures it then asks for.
+        var madeRooms: [DiagramRequest: NSImage] { lock.withLock { made } }
+
+        /// The diagrams and tables asked for that were not here, each with the picture that stood in for it.
+        var askedDiagrams: [(request: DiagramRequest, given: ObjectIdentifier?)] { lock.withLock { asked.diagrams } }
+        var askedMath: [MathRequest] { lock.withLock { asked.math } }
+        var askedImages: [String] { lock.withLock { asked.images } }
+        var askedLoadedImages: [String] { lock.withLock { asked.loaded } }
+
+        var source: PictureSource {
+            PictureSource(images: { self.image($0, loaded: false) }, loadedImages: { self.image($0, loaded: true) },
+                          diagrams: { self.block(self.look.diagramRequest($0)) }, tables: { self.block(self.look.tableRequest($0, width: $1)) },
+                          scrollsSideways: { self.wide.contains(ObjectIdentifier($0)) },
+                          math: { self.formula(self.look.mathRequest($0, display: $1)) })
+        }
+
+        private func image(_ destination: String, loaded: Bool) -> NSImage? {
+            if let cached = images[destination] { return cached }
+            lock.withLock {
+                if loaded { asked.loaded.append(destination) } else { asked.images.append(destination) }
+            }
+            return nil
+        }
+
+        /// As `ThemedTextView.blockImage`: the picture for this very request, a miss that is known, or
+        /// the last picture of the diagram, which stands in.
+        private func block(_ request: DiagramRequest) -> NSImage? {
+            if let cached = diagrams[request] { return cached }
+            var standIn = latest[DiagramLook(request)]
+            if inLiveResize, standIn != nil { return standIn }
+            return lock.withLock {
+                // A table never drawn has its room, as in the view.
+                if standIn == nil, hasWidth {
+                    if let room = rooms[request] {
+                        standIn = room
+                    } else if let room = ThemedTextView.room(for: request) {
+                        rooms[request] = room
+                        made[request] = room
+                        standIn = room
+                    }
+                }
+                asked.diagrams.append((request, standIn.map(ObjectIdentifier.init)))
+                return standIn
+            }
+        }
+
+        private func formula(_ request: MathRequest) -> MathPicture? {
+            if let cached = math[request] { return cached }
+            lock.withLock { asked.math.append(request) }
+            return nil
+        }
     }
 
     /// Pictures stood in at the old width while the window was resized; the new width's are drawn now,
@@ -954,18 +1896,26 @@ final class ThemedTextView: NSTextView {
     /// starts the drawing and re-renders the text when it lands (one pass however many land
     /// together). Every outcome is cached, misses too.
     func picture(forMath tex: String, display: Bool) -> MathPicture? {
-        let request = MathRequest(tex: tex, display: display, theme: theme, dark: style.isDark, fontSize: style.body.pointSize)
+        mathPicture(for: pictureLook.mathRequest(tex, display: display))
+    }
+
+    private func mathPicture(for request: MathRequest) -> MathPicture? {
         if let cached = mathCache[request] { return cached }
         guard !pendingMath.contains(request) else { return nil }
         pendingMath.insert(request)
+        var isAsking = true
         mathRenderer(request) { [weak self] picture in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.pendingMath.remove(request)
                 self.mathCache[request] = .some(picture)
-                if picture != nil { self.scheduleRehighlight() }
+                if picture != nil, self.presentation == .inline, !isAsking {
+                    self.landedMath.insert(request)
+                    self.scheduleRestyle()
+                }
             }
         }
+        isAsking = false
         if let drawn = mathCache[request] { return drawn }
         return nil
     }
@@ -978,6 +1928,85 @@ final class ThemedTextView: NSTextView {
             self.rehighlightScheduled = false
             if self.presentation == .inline { self.rehighlight() }
         }
+    }
+
+    /// The diagrams, tables and formulas whose pictures landed since their blocks were last styled.
+    private var landedDiagrams: Set<DiagramRequest> = []
+    private var landedMath: Set<MathRequest> = []
+    /// The destinations of the images that a pass worked out aside found no picture for and that have one.
+    private var landedImages: Set<String> = []
+    private var restyleScheduled = false
+
+    /// Has the blocks of the pictures that landed styled again, in the main actor's next turn: those
+    /// that land together share it.
+    private func scheduleRestyle() {
+        guard !restyleScheduled else { return }
+        restyleScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.restyleScheduled = false
+            self.restyleLanded()
+        }
+    }
+
+    /// Styles again the blocks whose pictures landed, and only those: every picture used to run a
+    /// pass over the whole text when it landed (30 ms for a text of 85,000 characters, 124 ms for one
+    /// of 185,000, whose 48 tables kept the window busy for eight seconds after it opened). A text
+    /// that changed since it was read gets its whole pass.
+    private func restyleLanded() {
+        // A pass under way (none is, between two turns of the main actor) would have them wait.
+        guard !isRehighlighting else {
+            scheduleRestyle()
+            return
+        }
+        // The pass that is on its way aside takes them in, or asks again when it is in (`adoptAside`).
+        guard !isStyledAside else { return }
+        let diagrams = landedDiagrams
+        let math = landedMath
+        let images = landedImages
+        landedDiagrams = []
+        landedMath = []
+        landedImages = []
+        guard presentation == .inline, !(diagrams.isEmpty && math.isEmpty && images.isEmpty) else { return }
+        guard let reading = currentReading, let textStorage, textStorage.editedMask.isEmpty else {
+            rehighlight()
+            return
+        }
+        let blocks = Self.blocks(drawnAs: diagrams, math, images, in: reading)
+        restyle(Self.joined(blocks.map { styledLines(around: $0, reading: reading) }), reading: reading)
+    }
+
+    /// The tables, diagrams and formulas of `reading` that the pictures of `diagrams` and `math` are
+    /// of, found by the sources they were asked with (`InlineStyle` asks by source, not by place).
+    private static func blocks(drawnAs diagrams: Set<DiagramRequest>, _ math: Set<MathRequest>, _ images: Set<String> = [], in reading: Reading) -> [NSRange] {
+        let text = reading.text
+        var blocks: [NSRange] = []
+        if !images.isEmpty {
+            for token in reading.tokens {
+                if case .image(let destination) = token.kind, images.contains(destination), NSMaxRange(token.range) <= text.length { blocks.append(token.range) }
+            }
+        }
+        let tables = Set(diagrams.filter { $0.kind == .table }.map(\.source))
+        if !tables.isEmpty {
+            blocks += reading.tables.filter { NSMaxRange($0) <= text.length && tables.contains(text.substring(with: $0)) }
+        }
+        let sources = Set(diagrams.filter { $0.kind == .diagram }.map(\.source))
+        let formulas = Set(math.map(\.tex))
+        guard !sources.isEmpty || !formulas.isEmpty else { return blocks }
+        for block in InlineStyle.fencedBlocks(in: reading.tokens, text: text) where NSMaxRange(block.range) <= text.length {
+            let source = block.lines.joined(separator: "\n")
+            if block.isDiagram ? sources.contains(MermaidRenderer.key(for: source)) : block.isMath && formulas.contains(source.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                blocks.append(block.range)
+            }
+        }
+        guard !formulas.isEmpty else { return blocks }
+        for token in reading.tokens {
+            guard case .math = token.kind, token.markers.count == 2, NSMaxRange(token.range) <= text.length else { continue }
+            let open = NSMaxRange(token.markers[0])
+            let tex = text.substring(with: NSRange(location: open, length: max(0, token.markers[1].location - open))).trimmingCharacters(in: .whitespacesAndNewlines)
+            if formulas.contains(tex) { blocks.append(token.range) }
+        }
+        return blocks
     }
 
     /// The column follows the width, and pictures are fitted to the text width, so a width change
@@ -1002,7 +2031,7 @@ final class ThemedTextView: NSTextView {
 
     /// Fits Live Preview's pictures (images, diagrams, formulas) to the text width again.
     private func refitPictures() {
-        if presentation == .inline, !resolvedImages.isEmpty || !resolvedDiagrams.isEmpty || !resolvedTables.isEmpty || !resolvedMath.isEmpty {
+        if presentation == .inline, awaitsWidth || !resolvedImages.isEmpty || !resolvedDiagrams.isEmpty || !resolvedTables.isEmpty || !resolvedMath.isEmpty {
             rehighlight()
         }
     }
@@ -1101,7 +2130,9 @@ final class ThemedTextView: NSTextView {
         let replacement = currentText.character(at: middle.location) == 0x20 ? "x" : " "
         guard shouldChangeText(in: middle, replacementString: replacement) else { return }
         textStorage.replaceCharacters(in: middle, with: replacement)
+        keepsReplacedLook = true
         didChangeText()
+        keepsReplacedLook = false
     }
 
     // MARK: A wide table scrolls sideways
@@ -1256,7 +2287,7 @@ final class ThemedTextView: NSTextView {
     func scroll(toAnchor anchor: String) {
         let name = anchor.removingPercentEncoding ?? anchor
         guard let line = line(ofAnchor: name) else { return }
-        if name.hasPrefix("fn-"), let reading, reading.facts.lines.indices.contains(line), reading.facts.lines[line].layout.leaf == .other {
+        if name.hasPrefix("fn-"), let reading = currentReading, reading.facts.lines.indices.contains(line), reading.facts.lines[line].layout.leaf == .other {
             setSelectedRange(NSRange(location: reading.facts.lines[line].range.location, length: 0))
             scrollRangeToVisible(selectedRange())
             return
@@ -1495,6 +2526,14 @@ final class ThemedTextView: NSTextView {
         if allowed, !isApplyingPairEdit, !isMultiRangeChange, let replacement = replacementString {
             pairing.textChanged(in: affectedCharRange, replacementLength: (replacement as NSString).length)
         }
+        if allowed {
+            // A change of attributes alone (no replacement) and several ranges at once are no one stretch.
+            if !isMultiRangeChange, let replacement = replacementString {
+                noteEdit(in: affectedCharRange, replacementLength: (replacement as NSString).length)
+            } else {
+                typedEdit = (0, 0, 0, false)
+            }
+        }
         return allowed
     }
 
@@ -1588,7 +2627,9 @@ final class ThemedTextView: NSTextView {
     /// False when this does not apply (the source look, marked text, several selections).
     private func moveCaret(down: Bool) -> Bool {
         guard presentation == .inline, !hasMarkedText(), selectedRanges.count == 1, let layoutManager, let textContainer, let textStorage,
-              textStorage.length > 0, textStorage.length <= Self.highlightingLimit else { return false }
+              textStorage.length > 0, textStorage.length <= highlightingLimit else { return false }
+        // The blocks drawn as pictures are known for the text as it was last styled.
+        if isStyledAside, textStorage.length <= wholePassLimit { rehighlight() }
         let text = textStorage.mutableString
         let selection = selectedRange()
         let caret = down ? NSMaxRange(selection) : selection.location
@@ -1617,7 +2658,7 @@ final class ThemedTextView: NSTextView {
     /// The diagram or formula block drawn as a picture whose last line holds `location`: the block's
     /// other lines are hidden, line breaks and all, so they are no lines on screen.
     private func collapsedBlock(endingInLineAt location: Int, text: NSString) -> NSRange? {
-        guard let textStorage, location <= text.length else { return nil }
+        guard let textStorage, location <= text.length, !isStyledAside else { return nil }
         let lineStart = text.lineRange(for: NSRange(location: location, length: 0)).location
         guard lineStart > 0, textStorage.attribute(.hiddenMarker, at: lineStart - 1, effectiveRange: nil) != nil else { return nil }
         return markers.blocks.first { $0.location < lineStart && NSLocationInRange(lineStart, $0) }
@@ -1793,7 +2834,11 @@ final class ThemedTextView: NSTextView {
     private static func firstShownCharacter(from index: Int, in storage: NSTextStorage?) -> Int {
         guard let storage else { return index }
         var shown = index
-        while shown < storage.length - 1, storage.attribute(.hiddenMarker, at: shown, effectiveRange: nil) != nil { shown += 1 }
+        var hidden = NSRange()
+        // By stretches: a table under its picture is tens of thousands of hidden characters.
+        while shown < storage.length - 1, storage.attribute(.hiddenMarker, at: shown, effectiveRange: &hidden) != nil {
+            shown = min(max(shown + 1, NSMaxRange(hidden)), storage.length - 1)
+        }
         return shown
     }
 
@@ -1859,9 +2904,23 @@ extension ThemedTextView: NSLayoutManagerDelegate {
         let pictures = Self.stretches(of: .mathPicture, in: span, of: textStorage)
         let blanks = Self.stretches(of: .spacer, in: span, of: textStorage)
         guard !hidden.isEmpty || !pictures.isEmpty || !blanks.isEmpty else { return 0 }
+        let breaks = Self.stretches(of: .hiddenBreak, in: span, of: textStorage)
         var newProperties = Array(UnsafeBufferPointer(start: properties, count: count))
+        // The stretches are in order and apart: found by halving, for every glyph of a text.
         func holds(_ stretches: [NSRange], _ character: Int) -> Bool {
-            stretches.contains { NSLocationInRange(character, $0) }
+            var low = 0
+            var high = stretches.count - 1
+            while low <= high {
+                let middle = (low + high) / 2
+                if character < stretches[middle].location {
+                    high = middle - 1
+                } else if character >= NSMaxRange(stretches[middle]) {
+                    low = middle + 1
+                } else {
+                    return true
+                }
+            }
+            return false
         }
         for index in 0..<count {
             let character = characterIndexes[index]
@@ -1870,12 +2929,29 @@ extension ThemedTextView: NSLayoutManagerDelegate {
             // closing fence). What the page does not show at all carries neither (`InlineStyle`).
             if holds(blanks, character) || holds(pictures, character) {
                 newProperties[index] = .controlCharacter
-            } else if holds(hidden, character) {
+            } else if holds(hidden, character), !holds(breaks, character) {
+                // A line break kept in a long hidden stretch stays the line break it is.
                 newProperties[index] = .null
             }
         }
         layoutManager.setGlyphs(glyphs, properties: newProperties, characterIndexes: characterIndexes, font: font, forGlyphRange: glyphRange)
         return count
+    }
+
+    /// Whether a line on screen is one of a long hidden stretch's own: hidden all through, with a line
+    /// break that was kept (`.hiddenBreak`). It has no height, whatever its block's lines have.
+    static func isHiddenLine(_ characters: NSRange, of storage: NSTextStorage) -> Bool {
+        var hidden = NSRange()
+        guard characters.length > 0, storage.attribute(.hiddenMarker, at: characters.location, effectiveRange: nil) != nil,
+              storage.attribute(.hiddenMarker, at: characters.location, longestEffectiveRange: &hidden, in: characters) != nil,
+              NSMaxRange(hidden) >= NSMaxRange(characters) else { return false }
+        var index = characters.location
+        while index < NSMaxRange(characters) {
+            var run = NSRange()
+            if storage.attribute(.hiddenBreak, at: index, longestEffectiveRange: &run, in: characters) != nil { return true }
+            index = max(NSMaxRange(run), index + 1)
+        }
+        return false
     }
 
     /// The stretches of `range` that carry `key`, in order.
@@ -1920,8 +2996,15 @@ extension ThemedTextView: NSLayoutManagerDelegate {
     func layoutManager(_ layoutManager: NSLayoutManager, shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<NSRect>, lineFragmentUsedRect: UnsafeMutablePointer<NSRect>, baselineOffset: UnsafeMutablePointer<CGFloat>, in textContainer: NSTextContainer, forGlyphRange glyphRange: NSRange) -> Bool {
         guard presentation == .inline, let textStorage else { return false }
         let characters = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
-        guard characters.length > 0, NSMaxRange(characters) <= textStorage.length,
-              let line = textStorage.attribute(.pageLine, at: characters.location, effectiveRange: nil) as? PageLine else { return false }
+        guard characters.length > 0, NSMaxRange(characters) <= textStorage.length else { return false }
+        if Self.isHiddenLine(characters, of: textStorage) {
+            lineFragmentRect.pointee.size.height = 0
+            lineFragmentUsedRect.pointee.origin.y = lineFragmentRect.pointee.origin.y
+            lineFragmentUsedRect.pointee.size.height = 0
+            baselineOffset.pointee = 0
+            return true
+        }
+        guard let line = textStorage.attribute(.pageLine, at: characters.location, effectiveRange: nil) as? PageLine else { return false }
         var above = line.baseline
         var below = line.height - line.baseline
         for anchor in Self.stretches(of: .mathPicture, in: characters, of: textStorage) {

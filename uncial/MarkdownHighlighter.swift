@@ -144,10 +144,14 @@ nonisolated enum MarkdownHighlighter {
         // blocks: the line regexes knew none of them; REF-3) and which are definitions (BUG-28). Its
         // body starts after the front matter.
         let bodyStart = FrontMatter.bodyLineOffset(of: text)
-        let blocks = MarkdownBlocks(bodyStart > 0 ? FrontMatter.split(text).body : text)
+        // The text comes from the text view as UTF-16, which every reading by Swift goes through a
+        // slow path for: its body is made a string of Swift's own once, for cmark's two readings of it.
+        var body = bodyStart > 0 ? FrontMatter.split(text).body : text
+        body.makeContiguousUTF8()
+        let blocks = MarkdownBlocks(body)
         let definitions = References(blocks, bodyStart: bodyStart)
         let cmarkLines = cmarkLineNumbers(of: lines, in: source)
-        let layout = MarkdownLines(bodyStart > 0 ? FrontMatter.split(text).body : text)
+        let layout = MarkdownLines(body)
         let sourceLines = lines.indices.map { index in
             let isFrontMatter = cmarkLines[index] < bodyStart
             var line = isFrontMatter ? MarkdownLines.Line() : layout[cmarkLines[index] - bodyStart]
@@ -515,10 +519,25 @@ nonisolated enum MarkdownHighlighter {
         }
         // Every construct needs a character most lines lack; a pass whose character is missing cannot
         // match and is skipped (the regexes ran on every line: two thirds of tokenizing, PERF-2).
-        let units = line.utf16
-        let hasBacktick = units.contains(0x60), hasBackslash = units.contains(0x5C), hasDollar = units.contains(0x24)
-        let hasAngle = units.contains(0x3C), hasBracket = units.contains(0x5B), hasTilde = units.contains(0x7E)
-        let hasEmphasis = units.contains(0x2A) || units.contains(0x5F)
+        // The line is read once for all of them (each was a reading of its own, of a line that comes
+        // from the text view as UTF-16, which Swift reads slowly).
+        var hasBacktick = false, hasBackslash = false, hasDollar = false, hasAngle = false, hasBracket = false, hasTilde = false
+        var hasEmphasis = false, hasBareLink = false
+        var units = [unichar](repeating: 0, count: scratch.length)
+        scratch.getCharacters(&units, range: NSRange(location: 0, length: scratch.length))
+        for unit in units {
+            switch unit {
+            case 0x60: hasBacktick = true
+            case 0x5C: hasBackslash = true
+            case 0x24: hasDollar = true
+            case 0x3C: hasAngle = true
+            case 0x5B: hasBracket = true
+            case 0x7E: hasTilde = true
+            case 0x2A, 0x5F: hasEmphasis = true
+            case 0x3A, 0x40, 0x2E: hasBareLink = true // ":", "@", "."
+            default: break
+            }
+        }
 
         // Math first, as the page's `MathSource` takes it out before cmark reads the line: TeX's `\{` and
         // `\,` are no escapes (BUG-28).
@@ -549,7 +568,7 @@ nonisolated enum MarkdownHighlighter {
         }
         // GFM's extended autolinks: a bare `https://…`, `www.…` or address is a link on the page. After
         // the atoms (none inside a code span, a tag or `<…>`) and never inside a link's own text or tail.
-        if hasBareLinkStart(units) {
+        if hasBareLink {
             for link in bareLinks(in: scratch, source: line as NSString, region: region) {
                 tokens.append(Token(range: shifted(link.range), kind: .autolink(destination: link.destination), markers: []))
             }
@@ -646,10 +665,6 @@ nonisolated enum MarkdownHighlighter {
         return tokens.sorted { $0.range.location < $1.range.location }
     }
 
-    private static func hasBareLinkStart(_ units: String.UTF16View) -> Bool {
-        units.contains(0x3A) || units.contains(0x40) || units.contains(0x2E) // ":", "@", "."
-    }
-
     private static let bareURL = regex(#"(?<![A-Za-z0-9_/:@.-])(?:https?://|ftp://|www\.)[^\s<]+"#)
     private static let bareEmail = regex(#"(?<![A-Za-z0-9._+/:-])[A-Za-z0-9._+-]+@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+"#)
     private static let entitySuffix = regex(#"&[A-Za-z0-9]+;$"#)
@@ -702,7 +717,12 @@ nonisolated enum MarkdownHighlighter {
             }
             return false
         }
-        for match in bareURL.matches(in: text, range: region) {
+        // A link needs `://` or `www.`, an address its `@`: nearly no line has either, and every line
+        // with a full stop was searched for both (a tenth of reading a report of long table rows).
+        let mayHoldURL = scratch.range(of: "://", options: [], range: region).location != NSNotFound
+            || scratch.range(of: "www.", options: [], range: region).location != NSNotFound
+        let mayHoldAddress = scratch.range(of: "@", options: [], range: region).location != NSNotFound
+        for match in mayHoldURL ? bareURL.matches(in: text, range: region) : [] {
             var range = match.range
             // The link ends before `<`; then GFM trims what a sentence leaves behind it.
             var changed = true
@@ -732,7 +752,7 @@ nonisolated enum MarkdownHighlighter {
                   !isWWW || segments.count >= 2, !segments.suffix(2).contains(where: { $0.contains("_") }), !isInsideLink(range) else { continue }
             links.append((range, isWWW ? "http://" + link : link))
         }
-        for match in bareEmail.matches(in: text, range: region) {
+        for match in mayHoldAddress ? bareEmail.matches(in: text, range: region) : [] {
             var range = match.range
             // An address does not end in `-` or `_`, and a trailing dot is the sentence's.
             while range.length > 0, scratch.character(at: NSMaxRange(range) - 1) == 0x2E { range.length -= 1 }

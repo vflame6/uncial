@@ -188,6 +188,25 @@ import Testing
         #expect(controller.previewTarget?.line == 1)
     }
 
+    /// An editor that was kept while Read Only hid it comes back where it stood: the mark goes
+    /// there, and Split View syncs the page to that line, not to the top a new editor is at.
+    @Test func anEditorThatWasKeptComesBackWhereItStood() {
+        let controller = ScrollSyncController()
+        controller.editorDidScroll(toLine: 120)
+        controller.panesDidChange(editor: (was: true, now: false), preview: (was: false, now: true), editorLine: 120)
+        controller.previewDidReport(line: 300)
+        #expect(controller.topLine == 300)
+        controller.panesDidChange(editor: (was: false, now: true), preview: (was: true, now: true), editorLine: 120)
+        #expect(controller.topLine == 120 && controller.lastEditorLine == 120)
+        controller.isEnabled = true
+        #expect(controller.previewTarget?.line == 120)
+        // A line asked for in the same step still wins.
+        controller.panesDidChange(editor: (was: true, now: false), preview: (was: true, now: true), editorLine: 120)
+        controller.reveal(line: 40)
+        controller.panesDidChange(editor: (was: false, now: true), preview: (was: true, now: true), editorLine: 120)
+        #expect(controller.lastEditorLine == 40)
+    }
+
     /// A pane that comes with a target set for it in the same step (a mode and a line asked for
     /// together) goes there, and so does the mark; the pane that went keeps none.
     @Test func aNewPaneWithATargetIsMarkedThere() {

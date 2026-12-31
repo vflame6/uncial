@@ -41,7 +41,9 @@ final class LineNumberRulerView: NSRulerView {
 
     /// Recomputes the width for the current line count and redraws. The text view calls it after every change.
     func invalidate() {
-        guard let textView else { return }
+        // Out of sight (Live Preview has the page's numbers, in the text) it asks nothing: the line
+        // count is read from the whole text after every keystroke.
+        guard let textView, scrollView?.rulersVisible == true else { return }
         let digitWidth = ("8" as NSString).size(withAttributes: [.font: textView.style.regular]).width
         let thickness = GutterMetrics(lineCount: textView.lineIndex.count, digitWidth: digitWidth).thickness
         if thickness != ruleThickness {

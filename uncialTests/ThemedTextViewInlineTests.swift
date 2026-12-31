@@ -813,6 +813,158 @@ private final class CoordinatorMirror: NSObject, NSTextViewDelegate {
         #expect(try !view.scrollsTable(with: wheel(at: over, of: view, dx: 0, dy: 2, phase: nil)))
     }
 
+    /// The room a wide table has in `view` and the column its text keeps, as the page has them.
+    private func rooms(of view: ThemedTextView) -> (column: InlineLayout.Column, wide: InlineLayout.WideRoom) {
+        (InlineLayout.column(viewWidth: view.bounds.width, typography: view.theme.typography, scale: 1),
+         InlineLayout.wideRoom(viewWidth: view.bounds.width, typography: view.theme.typography, scale: 1))
+    }
+
+    /// Where the picture on the character at `anchor` begins and how wide it shows, in `view`'s coordinates.
+    private func extent(ofPictureAt anchor: Int, in view: ThemedTextView) throws -> (x: CGFloat, width: CGFloat, middle: CGFloat) {
+        let layout = try #require(view.layoutManager as? InlineLayoutManager)
+        layout.ensureLayout(for: view.textContainer!)
+        let picture = try #require(view.textStorage?.attribute(.mathPicture, at: anchor, effectiveRange: nil) as? MathPicture)
+        let glyph = layout.glyphIndexForCharacter(at: anchor)
+        let fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let x = view.textContainerOrigin.x + fragment.minX + layout.location(forGlyphAt: glyph).x - (picture.breakout?.lead ?? 0)
+        return (x, picture.shownWidth, view.textContainerOrigin.y + fragment.minY + layout.location(forGlyphAt: glyph).y - picture.size.height / 2)
+    }
+
+    /// With wide tables taking the window's width, a table that has the column to itself is asked
+    /// for at the room the window gives it, and its picture, wider than the column, stands past its
+    /// line on the column's middle, where the page sets it: its anchor takes the line and no more, the
+    /// text keeps its column, and the picture is drawn where no line reaches, beyond the text
+    /// container. (Such a table ended at the column's edge and scrolled sideways there, however wide
+    /// the window was.)
+    @Test func aTableTooWideForTheColumnTakesTheWindowsWidth() async throws {
+        var asked: [CGFloat] = []
+        // "intro\n\n" 0–6, "| a | b |\n" 7–16, "|---|---|\n" 17–26, "| 1 | 2 |\n" 27–36, "\n" 37, "end" 38–40.
+        let editor = EditorWindow("intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nend", width: 1400, height: 400) { view in
+            view.widensTables = true
+            view.diagramRenderer = { request, completion in
+                asked.append(request.width)
+                // As the stage draws a table that fits the room it has: here 1,000 points wide.
+                completion(NSImage.filled(with: .blue, size: NSSize(width: 1000, height: 80)))
+            }
+        }
+        defer { editor.close() }
+        let view = editor.textView
+        await eventually { view.resolvedTables == [7] && !asked.isEmpty }
+        let (column, wide) = rooms(of: view)
+        try #require(wide.width > 1000 && column.width < 1000, "the view is \(view.bounds.width) wide")
+        #expect(asked.last == floor(wide.width), "the table was asked for at \(asked)")
+        let picture = try #require(view.textStorage?.attribute(.mathPicture, at: 27, effectiveRange: nil) as? MathPicture)
+        let lead = InlineLayout.lead(ofTable: 1000, column: floor(column.width), in: wide, scale: 1)
+        #expect(picture.size.width == 1000 && picture.sideways == nil && picture.advance == floor(column.width))
+        #expect(picture.breakout == MathPicture.Breakout(room: floor(column.width), lead: lead) && lead > 0)
+        // The text is where it was: a paragraph's line starts at the column and is as wide.
+        let layout = try #require(view.layoutManager)
+        let line = layout.lineFragmentRect(forGlyphAt: layout.glyphIndexForCharacter(at: 38), effectiveRange: nil)
+        let padding = view.textContainer!.lineFragmentPadding
+        #expect(abs(view.textContainerOrigin.x + line.minX + padding - column.x) < 0.01 && abs(line.width - 2 * padding - column.width) < 0.01)
+        // And the picture is on the column's middle, drawn on both sides of the column.
+        let table = try extent(ofPictureAt: 27, in: view)
+        #expect(abs(table.x - (column.x - lead)) < 0.01 && abs(table.x + 500 - (column.x + column.width / 2)) <= 1)
+        let rep = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let pixels = CGFloat(rep.pixelsWide) / view.bounds.width
+        // The view's bitmap is in the screen's colors: blue is what is far more blue than red or green.
+        func isBlue(at x: CGFloat) -> Bool {
+            let color = rep.colorAt(x: Int(x * pixels), y: Int(table.middle * pixels))?.usingColorSpace(.sRGB)
+            return color.map { $0.blueComponent > 0.7 && $0.redComponent < 0.45 && $0.greenComponent < 0.45 } ?? false
+        }
+        #expect(isBlue(at: table.x + 20) && isBlue(at: column.x + 20) && isBlue(at: table.x + 980), "the table is not drawn past the column")
+        #expect(!isBlue(at: table.x - 20) && !isBlue(at: table.x + 1020))
+    }
+
+    /// A table too wide even for the window is seen through the room the window gives it, from the
+    /// window's one margin to the other, and scrolls sideways there, under the pointer wherever it is
+    /// over the table, beside the column too.
+    @Test func aTableTooWideForTheWindowScrollsInTheWindowsWidth() async throws {
+        var drawn: NSImage?
+        let editor = EditorWindow("intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nend", width: 1400, height: 400) { view in
+            view.widensTables = true
+            view.diagramRenderer = { request, completion in
+                // As the stage draws a table too wide for its room: whole, here 500 points wider.
+                let image = NSImage.filled(with: .blue, size: NSSize(width: request.width + 500, height: 80))
+                drawn = image
+                completion(image)
+            }
+        }
+        defer { editor.close() }
+        let view = editor.textView
+        await eventually { view.resolvedTables == [7] && drawn != nil }
+        let image = try #require(drawn)
+        let (column, wide) = rooms(of: view)
+        let picture = try #require(view.textStorage?.attribute(.mathPicture, at: 27, effectiveRange: nil) as? MathPicture)
+        #expect(picture.size == image.size && picture.sideways?.visible == floor(wide.width) && picture.advance == floor(column.width))
+        #expect(picture.breakout?.lead == wide.lead)
+        let table = try extent(ofPictureAt: 27, in: view)
+        let beside = NSPoint(x: table.x + 30, y: table.middle)
+        try #require(beside.x < column.x)
+        let found = try #require(view.sidewaysPicture(at: beside))
+        #expect(found.window.width == floor(wide.width) && abs(found.window.minX - (column.x - wide.lead)) < 0.01)
+        #expect(try view.scrollsTable(with: wheel(at: beside, of: view, dx: -10, dy: 2, phase: 1)))
+        #expect(try view.scrollsTable(with: wheel(at: beside, of: view, dx: -1000, dy: 0, phase: 2)))
+        #expect((view.layoutManager as? InlineLayoutManager)?.offset(of: image) == 500)
+    }
+
+    /// Only a table that has the column to itself takes more than its line: one inside a quote keeps
+    /// to its paragraph, as on the page, and is asked for at that width.
+    @Test func aTableInAQuoteKeepsToItsParagraph() async throws {
+        var asked: [CGFloat] = []
+        let text = "intro\n\n> | a | b |\n> |---|---|\n> | 1 | 2 |\n\nend"
+        let editor = EditorWindow(text, width: 1400, height: 400) { view in
+            view.widensTables = true
+            view.diagramRenderer = { request, completion in
+                asked.append(request.width)
+                completion(NSImage.filled(with: .blue, size: NSSize(width: request.width, height: 80)))
+            }
+        }
+        defer { editor.close() }
+        let view = editor.textView
+        await eventually { !view.resolvedTables.isEmpty && !asked.isEmpty }
+        let column = rooms(of: view).column
+        let width = try #require(asked.last)
+        #expect(width < column.width, "the quoted table was asked for at \(width), the column is \(column.width) wide")
+        // The picture rides on a character of the table's last line.
+        var found: MathPicture?
+        view.textStorage?.enumerateAttribute(.mathPicture, in: (text as NSString).range(of: "> | 1 | 2 |"), options: []) { value, _, _ in
+            found = found ?? (value as? MathPicture)
+        }
+        let picture = try #require(found)
+        #expect(picture.breakout == nil && picture.advance == width)
+    }
+
+    /// A table drawn narrower than the room it was asked for wraps nothing: when the room changes,
+    /// as it does with every width of the window once tables take it, its picture stays and nothing
+    /// is asked. One that filled its room is drawn for the new one. (Every table of a text would be
+    /// drawn again at each width.)
+    @Test func aTableThatWrapsNothingKeepsItsPictureAtAnotherWidth() async throws {
+        var requests: [DiagramRequest] = []
+        let text = "intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nmiddle\n\n| c | d |\n|---|---|\n| 3 | 4 |\n\nafter"
+        let editor = EditorWindow(text, width: 1400, height: 400) { view in
+            view.widensTables = true
+            view.diagramRenderer = { request, completion in
+                requests.append(request)
+                // The first table is 200 points wide whatever room it has; the second fills its room.
+                completion(NSImage.filled(with: .blue, size: NSSize(width: request.source.contains("| a |") ? 200 : request.width, height: 60)))
+            }
+        }
+        defer { editor.close() }
+        let view = editor.textView
+        let anchors = ["| 1 | 2 |", "| 3 | 4 |"].map { (text as NSString).range(of: $0).location }
+        func shown(_ index: Int) -> MathPicture? { view.textStorage?.attribute(.mathPicture, at: anchors[index], effectiveRange: nil) as? MathPicture }
+        await eventually { requests.count == 2 && view.resolvedTables.count == 2 }
+        let first = try #require(shown(0)?.image)
+        let second = try #require(shown(1)?.image)
+        try #require(requests.count == 2 && second.size.width > 1000)
+        editor.window.setContentSize(NSSize(width: 1200, height: 400))
+        await eventually { requests.count > 2 && shown(1)?.image !== second }
+        #expect(requests.count == 3 && requests.last?.source.contains("| c |") == true, "asked again for \(requests.dropFirst(2).map(\.source))")
+        #expect(shown(0)?.image === first && shown(1)?.image.size.width == requests.last?.width)
+    }
+
     /// A click on a rendered link follows it, as on the page, and leaves the caret where it is; a link
     /// into the document finds its heading, or its footnote.
     @Test func clickingALinkFollowsIt() {

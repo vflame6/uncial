@@ -84,6 +84,14 @@ struct EditorSettingsView: View {
             }
 
             Section {
+                Toggle("Let wide tables use the window’s width", isOn: $settings.wideTables)
+            } header: {
+                Text("Tables")
+            } footer: {
+                Text("A table too wide for the text’s column grows past it, up to the window’s edges, in the rendered page and in Live Preview. The text keeps its column. Quick Look and exports keep tables in the column.")
+            }
+
+            Section {
                 Toggle("Sync scrolling between source and preview", isOn: $settings.syncScrolling)
                 Slider(value: $settings.splitRatio, in: SplitLayout.ratioRange, step: SplitLayout.ratioStep) {
                     Text("Source pane width")

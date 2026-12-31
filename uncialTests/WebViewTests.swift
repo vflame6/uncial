@@ -63,6 +63,20 @@ import WebKit
         #expect(try await answer(of: "(\(color)) == 'rgb(4, 5, 6) two' ? 'restyled' : ''", in: webView) == "restyled")
     }
 
+    /// Whether wide tables take the window's width reaches a window's page as a class of its root:
+    /// there from the load, kept by a body swap, and changed in place when the switch is.
+    @Test func thePageLearnsOfWideTablesInPlace() async throws {
+        let (webView, coordinator) = preview()
+        let state = "document.getElementById('p') ? document.documentElement.classList.contains('wide-tables') + ' ' + document.getElementById('p').innerText : ''"
+        coordinator.setWideTables(true)
+        coordinator.show(body: "<p id=\"p\">one</p>", title: "t", theme: .macOS, baseURL: nil, remoteContent: true)
+        #expect(try await answer(of: state, in: webView) == "true one")
+        coordinator.show(body: "<p id=\"p\">two</p>", title: "t", theme: .macOS, baseURL: nil, remoteContent: true)
+        #expect(try await answer(of: "(\(state)) == 'true two' ? 'kept' : ''", in: webView) == "kept")
+        coordinator.setWideTables(false)
+        #expect(try await answer(of: "(\(state)) == 'false two' ? 'off' : ''", in: webView) == "off")
+    }
+
     /// With remote content off the rule list keeps the user's stylesheet off the web like the document:
     /// a picture it names is not fetched. On, it is.
     @Test func customStylesheetLoadsFromTheWebOnlyWhenAllowed() async throws {

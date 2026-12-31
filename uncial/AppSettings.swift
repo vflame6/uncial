@@ -17,6 +17,7 @@ final class AppSettings {
         static let showStatusBar = "showStatusBar"
         static let showOutline = "showOutline"
         static let readableLineWidth = "readableLineWidth"
+        static let wideTables = "wideTables"
         static let autosave = "autosave"
         static let externalChangePolicy = "externalChangePolicy"
         static let loadRemoteContent = "loadRemoteContent"
@@ -82,6 +83,14 @@ final class AppSettings {
 
     var readableLineWidth: Bool {
         didSet { defaults.set(readableLineWidth, forKey: Key.readableLineWidth) }
+    }
+
+    /// Let a table too wide for the text's column take the window's width, in the rendered page of a
+    /// window and in Live Preview (Settings ▸ Editor ▸ *Let wide tables use the window’s width*). Off,
+    /// the default, such a table scrolls sideways within the column. Quick Look and exports are not
+    /// told: their tables keep to the column.
+    var wideTables: Bool {
+        didSet { defaults.set(wideTables, forKey: Key.wideTables) }
     }
 
     /// Write edits to the file on their own shortly after typing pauses. Off (the default), the file
@@ -222,6 +231,7 @@ final class AppSettings {
         showStatusBar = defaults.bool(forKey: Key.showStatusBar)
         showOutline = defaults.bool(forKey: Key.showOutline)
         readableLineWidth = defaults.object(forKey: Key.readableLineWidth) == nil ? true : defaults.bool(forKey: Key.readableLineWidth)
+        wideTables = defaults.bool(forKey: Key.wideTables)
         autosave = defaults.bool(forKey: Key.autosave)
         externalChangePolicy = ExternalChangePolicy(rawValue: defaults.string(forKey: Key.externalChangePolicy) ?? "") ?? .ask
         // Off unless the reader turned it on. From 2026-09-26 to 2026-12-11 it was on by default, so

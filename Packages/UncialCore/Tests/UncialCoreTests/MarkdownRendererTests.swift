@@ -145,6 +145,16 @@ import Testing
         #expect(HTMLDocument.wrap(body: "", title: "t", lineNumbers: true).contains("<html data-theme=\"macos\" class=\"line-numbers\">"))
     }
 
+    /// A table takes the window's width only in a page that asks for it, a window of the app: Quick
+    /// Look's page and an export are not asked for that way.
+    @Test func wideTablesClassIsOptIn() {
+        #expect(HTMLDocument.wrap(body: "", title: "t", wideTables: true).contains("<html data-theme=\"macos\" class=\"wide-tables\">"))
+        #expect(HTMLDocument.wrap(body: "", title: "t", lineNumbers: true, wideTables: true).contains("<html data-theme=\"macos\" class=\"line-numbers wide-tables\">"))
+        let table = "| a |\n|---|\n| 1 |"
+        #expect(!renderer.renderDocument(table, title: "t").contains("<html data-theme=\"macos\" class"))
+        #expect(!renderer.renderExport(table, title: "t").contains("<html data-theme=\"macos\" class"))
+    }
+
     @Test func sourcePositionsAreOptInAndShiftedPastFrontMatter() {
         #expect(!renderer.renderBody("# T").contains("data-sourcepos") && !renderer.renderBody("# T").contains("data-line"))
         #expect(renderer.renderBody("# T", sourcePositions: true).contains("<h1 id=\"t\" data-line=\"1\" data-sourcepos=\"1:1-1:3\">"))

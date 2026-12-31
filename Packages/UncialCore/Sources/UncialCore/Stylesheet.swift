@@ -9,6 +9,13 @@ import Foundation
 /// its own script (`PreviewScripts.copyButtons`); no other page has those elements.
 /// `@media print` lays the page out for paper (the PDF export, and a browser printing an exported page);
 /// WebKit honors `break-inside: avoid` but not `break-after: avoid`, hence `.print-keep`.
+/// The `html.wide-tables` rules give a table too wide for the article's column the window's width
+/// (`HTMLDocument.wrap(wideTables:)`, which only the app's windows ask for): the table's box, at least
+/// the column's, grows by what the window has beyond the article and is set on the column's middle,
+/// by whole pixels, so that a table that fits stays where it was and one that does not is centered
+/// (the declarations with `round()` follow ones without, for a WebKit that does not know it). With
+/// line numbers, whose gutter stands left of the column, the table keeps the column's left edge and
+/// takes the room to the window's right.
 public enum Stylesheet {
     /// The base sheet followed by the theme's variables and overrides. Fixed to light or dark (the
     /// app's Appearance setting, for Quick Look, whose window the extension cannot set), the sheet names
@@ -198,6 +205,10 @@ public enum Stylesheet {
     table { border-spacing: 0; border-collapse: collapse; display: block; width: max-content; max-width: 100%; overflow: auto; }
     table::-webkit-scrollbar { height: 8px; }
     table::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--fg) 30%, transparent); border-radius: 4px; }
+    @media screen {
+      html.wide-tables .markdown-body > table { min-width: 100%; max-width: calc(100% + max(0px, 100vw - var(--content-width))); margin-left: 50%; margin-left: round(down, 50%, 1px); transform: translateX(-50%); transform: translateX(round(up, -50%, 1px)); }
+      html.wide-tables.line-numbers .markdown-body > table { max-width: calc(100% + max(0px, (100vw - var(--content-width)) / 2)); margin-left: 0; transform: none; }
+    }
     th, td { padding: 6px 13px; border: 1px solid var(--border); }
     th { font-weight: 600; }
     tr { background: var(--bg); border-top: 1px solid var(--border-muted); }

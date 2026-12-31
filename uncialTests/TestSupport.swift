@@ -95,11 +95,13 @@ extension NSImage {
     }
 }
 
-/// Loads `html` into a 400-point WebKit view in a borderless window that is never shown, in
-/// `appearance` when given, waits for the page, hands the view to `body` and closes the window.
+/// Loads `html` into a WebKit view of `size` (400 points a side unless given) in a borderless window
+/// that is never shown, in `appearance` when given, waits for the page, hands the view to `body` and
+/// closes the window.
 @MainActor
-func withWebPage<T>(_ html: String, appearance: NSAppearance.Name? = nil, _ body: (WKWebView) async throws -> T) async throws -> T {
-    let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 400))
+func withWebPage<T>(_ html: String, appearance: NSAppearance.Name? = nil, size: NSSize = NSSize(width: 400, height: 400),
+                    _ body: (WKWebView) async throws -> T) async throws -> T {
+    let webView = WKWebView(frame: NSRect(origin: .zero, size: size))
     let window = NSWindow(contentRect: webView.frame, styleMask: [.borderless], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
     window.contentView = webView

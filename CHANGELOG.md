@@ -2,7 +2,7 @@
 
 What changed for the people who use Uncial, newest first. `make release x.y.z` puts the section named after the version in front of the release's notes on GitHub, and refuses to release while notes still stand under Unreleased.
 
-## Unreleased
+## 1.3.2
 
 ### Large documents open faster and show whole in Live Preview
 
@@ -16,6 +16,15 @@ What changed for the people who use Uncial, newest first. `make release x.y.z` p
 - A long document opens without holding the window: the text is there at once in Raw Editor and Split View, and in Live Preview the page appears as soon as it is worked out, a fraction of a second later.
 - A very large table is sharp on every screen and takes a fraction of the memory: only the part in view is kept at full sharpness.
 - Changing the mode is quicker. Coming back from Read Only, the editor is where you left it, with its undo history; it used to start over at the top.
+
+### Wide tables can take the window's width
+
+A table too wide for the text's column was squeezed into it, its cells wrapped down to a word a line, and scrolled sideways there however wide the window was.
+
+- Settings ▸ Editor ▸ *Let wide tables use the window's width*, off by default: such a table grows past the column, centered on it, up to the window's edges, in Read Only, in Split View's preview and in Live Preview. The text keeps its column, and a table that fits it stays where it is.
+- A table wider than the window still scrolls sideways, now across the window's width.
+- With line numbers shown, the table keeps the column's left edge and grows to the right.
+- Tables inside a list, a quote or a callout, and the tables of Quick Look and of exported files, are as before.
 
 ## 1.3.1
 

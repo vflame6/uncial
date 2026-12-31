@@ -26,6 +26,7 @@ import UncialCore
         #expect(settings.showStatusBar == false)
         #expect(settings.showOutline == false)
         #expect(settings.readableLineWidth == true)
+        #expect(settings.wideTables == false)
         #expect(settings.autosave == false)
         #expect(settings.externalChangePolicy == .ask)
         #expect(settings.loadRemoteContent == false)
@@ -56,6 +57,7 @@ import UncialCore
         settings.showStatusBar = true
         settings.showOutline = true
         settings.readableLineWidth = false
+        settings.wideTables = true
         settings.autosave = true
         settings.externalChangePolicy = .reload
         settings.loadRemoteContent = true
@@ -81,6 +83,7 @@ import UncialCore
         #expect(reloaded.showStatusBar == true)
         #expect(reloaded.showOutline == true)
         #expect(reloaded.readableLineWidth == false)
+        #expect(reloaded.wideTables == true)
         #expect(reloaded.autosave == true)
         #expect(reloaded.externalChangePolicy == .reload)
         #expect(reloaded.loadRemoteContent == true)

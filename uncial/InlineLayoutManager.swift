@@ -530,11 +530,12 @@ final class InlineLayoutManager: NSLayoutManager {
     }
 
     /// Where the picture on the anchor glyph `glyph` is drawn, in the container's coordinates, at its
-    /// whole size: its baseline on the text's.
+    /// whole size: its baseline on the text's. One that stands past its line (`MathPicture.Breakout`)
+    /// begins that far before its anchor.
     private func rect(of picture: MathPicture, atGlyph glyph: Int) -> NSRect {
         let fragment = lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
         let position = location(forGlyphAt: glyph)
-        return NSRect(x: fragment.minX + position.x - (picture.box?.left ?? 0), y: fragment.minY + position.y - picture.baseline,
+        return NSRect(x: fragment.minX + position.x - (picture.box?.left ?? 0) - (picture.breakout?.lead ?? 0), y: fragment.minY + position.y - picture.baseline,
                       width: picture.size.width, height: picture.size.height)
     }
 
@@ -682,17 +683,41 @@ final class InlineLayoutManager: NSLayoutManager {
         guard let storage = textStorage else { return }
         let characters = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
         storage.enumerateAttribute(.mathPicture, in: characters, options: []) { value, range, _ in
-            guard let picture = value as? MathPicture else { return }
-            let glyph = glyphIndexForCharacter(at: range.location)
-            guard propertyForGlyph(at: glyph) == .controlCharacter else { return }
-            willDrawPicture?(picture.image)
-            guard !picture.image.representations.isEmpty else { return }
-            let target = rect(of: picture, atGlyph: glyph).offsetBy(dx: origin.x, dy: origin.y)
-            if let sideways = picture.sideways {
-                draw(picture, seenThrough: sideways, at: target)
-            } else {
-                draw(picture.image, in: target)
-            }
+            // A picture that stands past its line is the text view's to draw (`drawBreakouts`).
+            guard let picture = value as? MathPicture, picture.breakout == nil else { return }
+            draw(picture, onCharacter: range.location, at: origin)
+        }
+    }
+
+    private func draw(_ picture: MathPicture, onCharacter index: Int, at origin: NSPoint) {
+        let glyph = glyphIndexForCharacter(at: index)
+        guard propertyForGlyph(at: glyph) == .controlCharacter else { return }
+        willDrawPicture?(picture.image)
+        guard !picture.image.representations.isEmpty else { return }
+        let target = rect(of: picture, atGlyph: glyph).offsetBy(dx: origin.x, dy: origin.y)
+        if let sideways = picture.sideways {
+            draw(picture, seenThrough: sideways, at: target)
+        } else {
+            draw(picture.image, in: target)
+        }
+    }
+
+    /// Draws the pictures that stand past their lines (`MathPicture.Breakout`: a table that takes
+    /// the window's width) on the lines `rect` crosses, `rect` in the container's coordinates and
+    /// the container at `origin`. `NSTextView` clips what it has the layout manager draw to the text
+    /// container, and these reach beyond it: the text view calls this after its own drawing, with
+    /// what it was asked to draw. The lines are those at the heights of `rect`, wherever it lies
+    /// sideways, and nothing is laid out for it.
+    func drawBreakouts(in rect: NSRect, at origin: NSPoint) {
+        guard !hidesText, let storage = textStorage, storage.length > 0, storage.editedMask.isEmpty, let container = textContainers.first else { return }
+        let band = NSRect(x: 0, y: rect.minY, width: max(container.size.width, 1), height: rect.height)
+        let glyphs = glyphRange(forBoundingRectWithoutAdditionalLayout: band, in: container)
+        guard glyphs.length > 0 else { return }
+        let characters = characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        guard NSMaxRange(characters) <= storage.length else { return }
+        storage.enumerateAttribute(.mathPicture, in: characters, options: []) { value, range, _ in
+            guard let picture = value as? MathPicture, picture.breakout != nil else { return }
+            draw(picture, onCharacter: range.location, at: origin)
         }
     }
 }

@@ -368,26 +368,40 @@ nonisolated final class MathPicture: NSObject, @unchecked Sendable {
         let bar: CGFloat
     }
 
+    /// How a picture wider than the room its line has stands past it: its anchor takes `room` of the
+    /// line, and the picture begins `lead` points before the anchor (a table that takes the window's
+    /// width, set on the column's middle as the page sets it). What lies past the line lies past the
+    /// text container too, where the text view draws nothing of its own accord: such a picture is
+    /// drawn by `InlineLayoutManager.drawBreakouts`.
+    struct Breakout: Equatable {
+        let room: CGFloat
+        let lead: CGFloat
+    }
+
     let image: NSImage
     let size: NSSize
     let baseline: CGFloat
     let isText: Bool
     let box: Box?
     let sideways: Sideways?
+    let breakout: Breakout?
 
-    init(image: NSImage, size: NSSize, baseline: CGFloat, isText: Bool = false, box: Box? = nil, sideways: Sideways? = nil) {
+    init(image: NSImage, size: NSSize, baseline: CGFloat, isText: Bool = false, box: Box? = nil, sideways: Sideways? = nil, breakout: Breakout? = nil) {
         self.image = image
         self.size = size
         self.baseline = baseline
         self.isText = isText
         self.box = box
         self.sideways = sideways
+        self.breakout = breakout
     }
 
     /// How far the picture's subject reaches above the baseline and under it, and how wide it is.
     var above: CGFloat { box?.above ?? baseline }
     var below: CGFloat { box?.below ?? size.height - baseline }
-    var advance: CGFloat { sideways?.visible ?? box?.width ?? size.width }
+    var advance: CGFloat { breakout?.room ?? sideways?.visible ?? box?.width ?? size.width }
+    /// How wide the picture shows: its window's width when it is seen through one.
+    var shownWidth: CGFloat { sideways?.visible ?? size.width }
 
     /// A picture that stands on the baseline.
     convenience init(image: NSImage, size: NSSize) {
@@ -400,7 +414,7 @@ nonisolated final class MathPicture: NSObject, @unchecked Sendable {
     override func isEqual(_ object: Any?) -> Bool {
         guard let other = object as? MathPicture else { return false }
         return image === other.image && size == other.size && baseline == other.baseline && isText == other.isText && box == other.box
-            && sideways == other.sideways
+            && sideways == other.sideways && breakout == other.breakout
     }
 
     override var hash: Int {
@@ -416,6 +430,11 @@ nonisolated final class MathPicture: NSObject, @unchecked Sendable {
     /// at its foot for the scroll bar.
     func seen(through width: CGFloat, bar: CGFloat) -> MathPicture {
         MathPicture(image: image, size: size, baseline: baseline, isText: isText, box: box, sideways: Sideways(visible: width, bar: bar))
+    }
+
+    /// Standing past the `room` its line has, `lead` points of it before its anchor.
+    func reaching(past room: CGFloat, lead: CGFloat) -> MathPicture {
+        MathPicture(image: image, size: size, baseline: baseline, isText: isText, box: box, sideways: sideways, breakout: Breakout(room: room, lead: lead))
     }
 
     /// Scaled down, never up, to fit `width`.
@@ -624,8 +643,10 @@ nonisolated struct InlineStyle {
     /// by letter. An image there gets the picture `loadedImages` has for its destination, which must
     /// fetch nothing. `textWidth` is the room for text, which bounds the pictures: one wider is scaled
     /// down, but a table's that `scrollsSideways` (drawn whole, wider than its room, because the page
-    /// scrolls that table in a box of its own) is seen through the room at its own size. Returns what
-    /// got a picture and what else is hidden.
+    /// scrolls that table in a box of its own) is seen through the room at its own size. With
+    /// `tableRoom` a table that has the column to itself has that room instead of its line's, and
+    /// stands past the line when it is wider (`MathPicture.Breakout`). Returns what got a picture and
+    /// what else is hidden.
     ///
     /// With `range`, only that part of the text is styled, from the tokens that start in it: whole
     /// lines carrying the base attributes, that hold every block (fenced code, callout, table) they
@@ -637,7 +658,7 @@ nonisolated struct InlineStyle {
                diagrams: (String) -> NSImage? = { _ in nil }, tables: (String, CGFloat) -> NSImage? = { _, _ in nil },
                scrollsSideways: (NSImage) -> Bool = { _ in false },
                math: (String, Bool) -> MathPicture? = { _, _ in nil }, revealed: NSRange = NSRange(location: 0, length: 0),
-               textWidth: CGFloat = .greatestFiniteMagnitude, range: NSRange? = nil) -> Resolved {
+               textWidth: CGFloat = .greatestFiniteMagnitude, tableRoom: InlineLayout.WideRoom? = nil, range: NSRange? = nil) -> Resolved {
         withoutActuallyEscaping(images) { images in
             withoutActuallyEscaping(loadedImages) { loadedImages in
                 withoutActuallyEscaping(diagrams) { diagrams in
@@ -646,7 +667,8 @@ nonisolated struct InlineStyle {
                             withoutActuallyEscaping(math) { math in
                                 let pictures = Pictures(images: images, loadedImages: loadedImages, diagrams: diagrams, tables: tables,
                                                         scrollsSideways: scrollsSideways, math: math)
-                                return apply(tokens, facts: given, to: storage, pictures: pictures, revealed: revealed, textWidth: textWidth, range: range)
+                                return apply(tokens, facts: given, to: storage, pictures: pictures, revealed: revealed, textWidth: textWidth,
+                                             tableRoom: tableRoom, range: range)
                             }
                         }
                     }
@@ -656,7 +678,7 @@ nonisolated struct InlineStyle {
     }
 
     private func apply(_ tokens: [MarkdownHighlighter.Token], facts given: Facts?, to storage: NSTextStorage,
-                       pictures: Pictures, revealed: NSRange, textWidth: CGFloat, range: NSRange?) -> Resolved {
+                       pictures: Pictures, revealed: NSRange, textWidth: CGFloat, tableRoom: InlineLayout.WideRoom?, range: NSRange?) -> Resolved {
         let text = storage.string as NSString
         let whole = range ?? NSRange(location: 0, length: text.length)
         let facts = given ?? Facts(text: storage.string)
@@ -682,7 +704,7 @@ nonisolated struct InlineStyle {
         if let frontMatter = facts.frontMatter, !facts.frontMatterIsBlank, frontMatter.location < NSMaxRange(whole), NSMaxRange(frontMatter) > whole.location {
             drawn.insert(Array(facts.lines.prefix { $0.isFrontMatter }), at: 0)
         }
-        let pictured = tablePictures(of: drawn, in: storage, pictures: pictures, revealed: revealed, textWidth: textWidth)
+        let pictured = tablePictures(of: drawn, in: storage, pictures: pictures, revealed: revealed, textWidth: textWidth, tableRoom: tableRoom)
         let tables = pictured.filter { !$0.isFrontMatter }.map(\.block)
         let shown = tables.isEmpty ? tokens : tokens.filter { !Self.holds(tables, $0.range.location) }
         applyInline(shown, to: storage, text: text, revealed: revealed)
@@ -2011,19 +2033,25 @@ nonisolated struct InlineStyle {
     }
 
     /// A table, or the front matter, that is drawn as a picture: its lines' characters, the first of
-    /// its last line, which the picture rides on, the room it has, and the picture.
+    /// its last line, which the picture rides on, the room its line has (`available`), the room the
+    /// picture has (`wide`: more than the line's for a table that may stand past it, in `reach`),
+    /// and the picture.
     fileprivate struct TablePicture {
         let block: NSRange
         let anchor: Int
         let isFrontMatter: Bool
         let available: CGFloat
+        let wide: CGFloat
+        let reach: InlineLayout.WideRoom?
         let image: NSImage
     }
 
     /// The tables of `tables` outside `revealed` whose pictures are ready, each asked for at the width
-    /// its paragraph has (the lines' own look must be in `storage` already).
+    /// its paragraph has (the lines' own look must be in `storage` already), or at `tableRoom`'s when
+    /// it has the column to itself: a table in a list, a quote or a callout keeps to its paragraph, as
+    /// on the page (`.markdown-body > table`), and so does the front matter.
     private func tablePictures(of tables: [[MarkdownHighlighter.SourceLine]], in storage: NSTextStorage, pictures: Pictures, revealed: NSRange,
-                               textWidth: CGFloat) -> [TablePicture] {
+                               textWidth: CGFloat, tableRoom: InlineLayout.WideRoom?) -> [TablePicture] {
         let text = storage.string as NSString
         return tables.compactMap { table in
             guard let first = table.first, let last = table.last else { return nil }
@@ -2031,8 +2059,10 @@ nonisolated struct InlineStyle {
             let block = NSRange(location: start, length: NSMaxRange(last.range) - start)
             guard block.length > 0, NSMaxRange(block) <= text.length, last.range.length > 0, !Self.touches(revealed, block) else { return nil }
             let available = floor(room(at: start, in: storage, textWidth: textWidth))
-            guard let image = pictures.tables(text.substring(with: block), available), image.size.width > 0, image.size.height > 0 else { return nil }
-            return TablePicture(block: block, anchor: last.range.location, isFrontMatter: first.isFrontMatter, available: available, image: image)
+            let reach = first.isFrontMatter || available < floor(textWidth) ? nil : tableRoom
+            let wide = max(available, floor(reach?.width ?? 0))
+            guard let image = pictures.tables(text.substring(with: block), wide), image.size.width > 0, image.size.height > 0 else { return nil }
+            return TablePicture(block: block, anchor: last.range.location, isFrontMatter: first.isFrontMatter, available: available, wide: wide, reach: reach, image: image)
         }
     }
 
@@ -2062,8 +2092,14 @@ nonisolated struct InlineStyle {
             // box on the page; any other picture wider than the room (one drawn for another width,
             // standing in during a resize) is scaled to it.
             let whole = MathPicture(image: image, size: image.size)
-            let scrolls = image.size.width > available + 0.5 && pictures.scrollsSideways(image)
-            let picture = scrolls ? whole.seen(through: available, bar: CGFloat(PageTypography.tableScrollbar) * scale) : whole.fitted(to: available)
+            let wide = table.wide
+            let scrolls = image.size.width > wide + 0.5 && pictures.scrollsSideways(image)
+            var picture = scrolls ? whole.seen(through: wide, bar: CGFloat(PageTypography.tableScrollbar) * scale) : whole.fitted(to: wide)
+            // With more room than its line has, a table wider than the line stands past it, where the
+            // page sets it: its anchor takes the line.
+            if let reach = table.reach, picture.shownWidth > available + 0.5 {
+                picture = picture.reaching(past: available, lead: InlineLayout.lead(ofTable: picture.shownWidth, column: available, in: reach, scale: scale))
+            }
             storage.addAttribute(.mathPicture, value: picture, range: NSRange(location: anchor, length: 1))
             resolved.tables.insert(start)
             // All of the block hides but the character the picture rides on, whatever hid it before

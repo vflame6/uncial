@@ -14,6 +14,8 @@ struct WebView: NSViewRepresentable {
     let textScale: Double
     /// Shows the source-line gutter (`data-line` labels from the renderer).
     let lineNumbers: Bool
+    /// Lets a table too wide for the article's column take the window's width (`AppSettings.wideTables`).
+    var wideTables = false
     let baseURL: URL?
     /// Whether the page may load from the web; off, `RemoteContentBlocker`'s rule list is installed first.
     let remoteContent: Bool
@@ -61,6 +63,7 @@ struct WebView: NSViewRepresentable {
         context.coordinator.onScroll = onScroll
         context.coordinator.onHoverLink = onHoverLink
         context.coordinator.setLineNumbers(lineNumbers)
+        context.coordinator.setWideTables(wideTables)
         context.coordinator.setTextScale(textScale)
         context.coordinator.attachments = attachments
         context.coordinator.show(body: body, title: title, theme: theme, baseURL: baseURL, remoteContent: remoteContent, customCSS: customCSS)
@@ -72,6 +75,7 @@ struct WebView: NSViewRepresentable {
         context.coordinator.onScroll = onScroll
         context.coordinator.onHoverLink = onHoverLink
         context.coordinator.setLineNumbers(lineNumbers)
+        context.coordinator.setWideTables(wideTables)
         context.coordinator.setTextScale(textScale)
         context.coordinator.attachments = attachments
         context.coordinator.show(body: body, title: title, theme: theme, baseURL: baseURL, remoteContent: remoteContent, customCSS: customCSS)
@@ -119,6 +123,7 @@ struct WebView: NSViewRepresentable {
         private var appliedToken = 0
         private var lastScrollTarget: ScrollTarget?
         private var lineNumbers = false
+        private var wideTables = false
         private var textScale = 1.0
         /// The rule list installed on the web view while remote content is off.
         private var blocker: WKContentRuleList?
@@ -147,6 +152,20 @@ struct WebView: NSViewRepresentable {
 
         private func applyLineNumbers(in webView: WKWebView) {
             webView.evaluateJavaScript("document.documentElement.classList.toggle('line-numbers', \(lineNumbers));", completionHandler: nil)
+        }
+
+        /// Lets tables too wide for the column take the window's width, or takes that back, in place
+        /// (the sheet's `html.wide-tables` rules); body swaps keep the class.
+        func setWideTables(_ flag: Bool) {
+            guard flag != wideTables else { return }
+            wideTables = flag
+            if !isLoading, let webView {
+                applyWideTables(in: webView)
+            }
+        }
+
+        private func applyWideTables(in webView: WKWebView) {
+            webView.evaluateJavaScript("document.documentElement.classList.toggle('wide-tables', \(wideTables));", completionHandler: nil)
         }
 
         /// Performs a new scroll request now, or once the page has loaded; nil forgets the last one.
@@ -224,7 +243,8 @@ struct WebView: NSViewRepresentable {
         /// added before a page that must stay off the web and removed before one that may load from it.
         private func loadPage(in webView: WKWebView) {
             guard let page else { return }
-            let html = HTMLDocument.wrap(body: currentBody ?? "", title: page.title, theme: page.theme, lineNumbers: lineNumbers, customCSS: page.customCSS)
+            let html = HTMLDocument.wrap(body: currentBody ?? "", title: page.title, theme: page.theme, lineNumbers: lineNumbers, wideTables: wideTables,
+                                         customCSS: page.customCSS)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let controller = webView.configuration.userContentController
@@ -264,6 +284,7 @@ struct WebView: NSViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             isLoading = false
             applyLineNumbers(in: webView)
+            applyWideTables(in: webView)
             webView.evaluateJavaScript(PreviewScripts.refreshCopyButtons, completionHandler: nil)
             if webView.pageZoom != textScale {
                 webView.pageZoom = textScale

@@ -18,6 +18,8 @@ struct MarkdownTextView: NSViewRepresentable {
     var limits = EditorLimits.standard
     /// Center a readable column in the inline presentation.
     let readableWidth: Bool
+    /// Let a table too wide for that column take the window's width (`AppSettings.wideTables`).
+    var widensTables = false
     /// The document's directory, for relative link and image destinations.
     let baseURL: URL?
     /// Whether http(s) images are fetched for Live Preview (`AppSettings.loadRemoteContent`).
@@ -102,6 +104,7 @@ struct MarkdownTextView: NSViewRepresentable {
         let shown = limits.presentation(for: presentation, length: (text as NSString).length)
         textView.presentation = shown
         textView.readableWidth = readableWidth
+        textView.widensTables = widensTables
         textView.baseURL = baseURL
         textView.loadsRemoteImages = loadsRemoteImages
         textView.attachmentSearch = attachmentSearch
@@ -145,6 +148,7 @@ struct MarkdownTextView: NSViewRepresentable {
         textView.attachmentDestination = attachmentDestination
         textView.theme = theme
         textView.readableWidth = readableWidth
+        textView.widensTables = widensTables
         textView.limits = limits
         // The text the editor itself just handed over comes back here at every keystroke, and the one
         // it was last found to hold at every other update (a scroll of the other pane): it is known by
@@ -567,11 +571,13 @@ final class ThemedTextView: NSTextView {
         let textWidth: CGFloat
         /// A text longer than this is not read: it stays plain.
         var limit = Int.max
+        /// The room a table that has the column to itself may take; nil keeps it to its line.
+        var tableRoom: InlineLayout.WideRoom?
 
         /// The same pass, of a text that was read as `reading` already.
         func read(as reading: Reading) -> PassInput {
             PassInput(text: text, length: length, previous: reading, presentation: presentation, style: style, numbersLines: numbersLines,
-                      codeForeground: codeForeground, selection: selection, textWidth: textWidth, limit: limit)
+                      codeForeground: codeForeground, selection: selection, textWidth: textWidth, limit: limit, tableRoom: tableRoom)
         }
     }
 
@@ -601,7 +607,7 @@ final class ThemedTextView: NSTextView {
         // after reading it (the pass a window opens with, before the text has its width).
         let previous = currentReading ?? (readAside?.edits == characterEdits ? readAside?.reading : nil)
         return PassInput(text: plainText, length: textStorage?.length ?? 0, previous: previous, presentation: presentation, style: style, numbersLines: showsLineNumbers,
-                         codeForeground: codeForeground, selection: selectedRange(), textWidth: textWidth, limit: highlightingLimit)
+                         codeForeground: codeForeground, selection: selectedRange(), textWidth: textWidth, limit: highlightingLimit, tableRoom: tableRoom)
     }
 
     /// What a pass worked out aside read the text as before it was given up, and the count of the
@@ -641,7 +647,7 @@ final class ThemedTextView: NSTextView {
                 found = InlineStyle(style: input.style, numbersLines: input.numbersLines)
                     .apply(reading.tokens, facts: reading.facts, to: target, images: pictures.images, loadedImages: pictures.loadedImages,
                            diagrams: pictures.diagrams, tables: pictures.tables, scrollsSideways: pictures.scrollsSideways, math: pictures.math,
-                           revealed: reveal, textWidth: input.textWidth)
+                           revealed: reveal, textWidth: input.textWidth, tableRoom: input.tableRoom)
                 markers = MarkerIndex(tokens: reading.tokens, resolvedImages: found.images, resolvedDiagrams: found.diagrams,
                                       resolvedMath: found.math, calloutBlocks: reading.wholes, alsoHidden: found.hidden)
             }
@@ -675,6 +681,7 @@ final class ThemedTextView: NSTextView {
         isUnstyled = false
         isPlain = false
         readAside = nil
+        breakoutsLinger = false
         showText()
         adopt(styled.target, in: changed)
         typingAttributes = style.baseAttributes
@@ -1247,6 +1254,36 @@ final class ThemedTextView: NSTextView {
             refitPictures()
         }
     }
+    /// In the inline presentation, with the readable column: a table too wide for the column takes
+    /// the window's width, as the page's does with `html.wide-tables` (Settings ▸ Editor ▸ *Let wide
+    /// tables use the window’s width*).
+    var widensTables = false {
+        didSet {
+            guard widensTables != oldValue else { return }
+            // Turned off, the pictures that stand past their lines are in the text until the pass
+            // that takes them back is: a long text is styled aside.
+            if !widensTables { breakoutsLinger = true }
+            // The tables' room changed: their pictures are asked for and set again, as after a resize.
+            refitPictures()
+            needsDisplay = true
+        }
+    }
+
+    private var breakoutsLinger = false
+
+    /// Whether the text may hold pictures that stand past their lines (`MathPicture.Breakout`), which
+    /// the view draws itself and for which it draws its whole width again.
+    private var drawsBreakouts: Bool { presentation == .inline && (widensTables || breakoutsLinger) }
+
+    /// The room a table that has the column to itself may take, where that is more than the column:
+    /// nil keeps every table to its line (the switch off, no readable column, the source look, a
+    /// window no wider than the page's article).
+    private var tableRoom: InlineLayout.WideRoom? {
+        guard widensTables, presentation == .inline, readableWidth else { return nil }
+        let room = InlineLayout.wideRoom(viewWidth: bounds.width, typography: style.typography, scale: style.scale, lineNumbers: showsLineNumbers)
+        return room.width > textWidth + 0.5 ? room : nil
+    }
+
     /// The document's directory; relative link and image destinations resolve against it.
     var baseURL: URL? {
         didSet {
@@ -1400,7 +1437,7 @@ final class ThemedTextView: NSTextView {
             let part = inline.apply(tokens, facts: reading.facts, to: textStorage, images: { self.image(for: $0) }, loadedImages: { self.loadedImage(for: $0) },
                                     diagrams: { self.image(forDiagram: $0) }, tables: { self.image(forTable: $0, width: $1) },
                                     scrollsSideways: { self.wideTables.contains($0) },
-                                    math: { self.picture(forMath: $0, display: $1) }, revealed: next, textWidth: textWidth, range: range)
+                                    math: { self.picture(forMath: $0, display: $1) }, revealed: next, textWidth: textWidth, tableRoom: tableRoom, range: range)
             CodeSyntaxStyle.apply(tokens, to: textStorage, style: style, foreground: codeForeground)
             Self.markGlyphs(of: MarkerIndex(tokens: tokens, resolvedImages: part.images, resolvedDiagrams: part.diagrams, resolvedMath: part.math, alsoHidden: part.hidden),
                             revealed: next, in: textStorage)
@@ -1569,8 +1606,10 @@ final class ThemedTextView: NSTextView {
         }
     }
 
-    /// The last picture drawn of each diagram, shown while one for a new width is on its way.
+    /// The last picture drawn of each diagram, shown while one for a new width is on its way, and the
+    /// width it was asked for.
     private var latestDiagrams: [DiagramLook: NSImage] = [:]
+    private var latestWidths: [DiagramLook: CGFloat] = [:]
 
     /// The tables' pictures that came wider than the room they were drawn for: a table too wide for
     /// it, drawn whole (`DiagramWebRenderer.tableImage`), which scrolls sideways in that room.
@@ -1639,6 +1678,13 @@ final class ThemedTextView: NSTextView {
             return latest
         }
         if inLiveResize, latest != nil { return latest }
+        // A table drawn narrower than the room it was asked for wraps nothing: it is as wide as it
+        // gets, and its picture is the one for any room it fits. (With tables that take the window's
+        // width, every table of the text would be drawn again each time the window's width changed.)
+        if request.kind == .table, let latest, let asked = latestWidths[look], latest.size.width + 1 <= min(asked, request.width) {
+            take(latest, for: request)
+            return latest
+        }
         guard !pendingDiagrams.contains(request) else { return latest ?? rooms[request] }
         // Drawn before, for an editor that is gone (another mode's, another window's): here at once.
         if diagramRenderer == nil, let drawn = DiagramWebRenderer.shared.cachedImage(for: request) {
@@ -1795,6 +1841,8 @@ final class ThemedTextView: NSTextView {
         if request.kind == .table, image.size.width > request.width + 0.5 { wideTables.add(image) }
         // A table drawn anew, for another width, stays where the last picture of it was scrolled to.
         if let last = latestDiagrams[look] { (layoutManager as? InlineLayoutManager)?.keepOffset(of: last, for: image) }
+        // The same picture taken for another room keeps the width it was drawn for.
+        if latestDiagrams[look] !== image { latestWidths[look] = request.width }
         latestDiagrams[look] = image
     }
 
@@ -2077,13 +2125,37 @@ final class ThemedTextView: NSTextView {
     /// Live Preview draws the page's line numbers left of the text's lines, where no line is laid
     /// out: what the text system asks to draw again for its lines reaches over there too, or a number
     /// would stay where its line was.
+    ///
+    /// A table that takes the window's width stands past its line on both sides: where there may be
+    /// such, what is drawn again for a line is the view's whole width at its height.
     override func setNeedsDisplay(_ rect: NSRect, avoidAdditionalLayout flag: Bool) {
         var rect = rect
         if presentation == .inline, showsLineNumbers, rect.minX > 0 {
             rect.size.width += rect.minX
             rect.origin.x = 0
         }
+        if drawsBreakouts {
+            rect.size.width = max(rect.maxX, bounds.maxX) - min(rect.minX, bounds.minX)
+            rect.origin.x = min(rect.minX, bounds.minX)
+        }
         super.setNeedsDisplay(rect, avoidAdditionalLayout: flag)
+    }
+
+    /// The text view has its layout manager draw within the text container and no further: it clips
+    /// to the container, and leaves that clip behind (probed 2026-12-31: what is drawn after
+    /// `super.draw` is cut at the container's edges unless the graphics state is put back). A table
+    /// that takes the window's width reaches past the container: those pictures are drawn here,
+    /// after everything else, wherever what is being drawn shows them.
+    override func draw(_ dirtyRect: NSRect) {
+        guard drawsBreakouts, let layoutManager = layoutManager as? InlineLayoutManager else {
+            super.draw(dirtyRect)
+            return
+        }
+        NSGraphicsContext.saveGraphicsState()
+        super.draw(dirtyRect)
+        NSGraphicsContext.restoreGraphicsState()
+        let origin = textContainerOrigin
+        layoutManager.drawBreakouts(in: dirtyRect.offsetBy(dx: -origin.x, dy: -origin.y), at: origin)
     }
 
     /// A click on a drawn task box toggles it instead of moving the caret.
